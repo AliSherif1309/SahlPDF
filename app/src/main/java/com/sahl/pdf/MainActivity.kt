@@ -104,8 +104,8 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(pal.bg)
-            fitsSystemWindows = true
         }
+        SahlCore.applySafeInsets(root, includeIme = true)
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

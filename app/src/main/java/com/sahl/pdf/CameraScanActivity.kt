@@ -54,7 +54,6 @@ class CameraScanActivity : Activity() {
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            fitsSystemWindows = true
         }
         preview = TextureView(this)
         root.addView(preview, FrameLayout.LayoutParams(-1, -1))
@@ -93,6 +92,20 @@ class CameraScanActivity : Activity() {
         root.addView(captureBtn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = dp(28)
         })
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val (l, t, r, b) = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val ins = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+                intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                intArrayOf(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            }
+            topBar.setPadding(dp(8) + l, dp(8) + t, dp(12) + r, dp(8))
+            (captureBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(28) + b
+            captureBtn.requestLayout()
+            insets
+        }
+        root.requestApplyInsets()
 
         setContentView(root)
     }
