@@ -380,19 +380,19 @@ class ReaderActivity : Activity(), PdfView.Listener {
         root.addView(progress, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
 
         root.setOnApplyWindowInsetsListener { _, insets ->
-            @Suppress("DEPRECATION")
-            val top = insets.systemWindowInsetTop
-            @Suppress("DEPRECATION")
-            val bottom = insets.systemWindowInsetBottom
-            @Suppress("DEPRECATION")
-            val left = insets.systemWindowInsetLeft
-            @Suppress("DEPRECATION")
-            val right = insets.systemWindowInsetRight
+            val (left, top, right, bottom) = if (Build.VERSION.SDK_INT >= 30) {
+                val ins = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                intArrayOf(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            }
             topContainer.setPadding(left, top, right, 0)
             bottomBar.setPadding(dp(16) + left, dp(6), dp(8) + right, dp(6) + bottom)
             insets
         }
         setContentView(root)
+        root.requestApplyInsets()
         layoutBehindSystemBars()
     }
 
