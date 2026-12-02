@@ -11,20 +11,33 @@ import android.provider.OpenableColumns
 import java.io.File
 
 /**
- * Lightweight zero-dependency ContentProvider for temporary camera scan photos in cacheDir/scans.
+ * Lightweight zero-dependency ContentProvider for temporary camera scan photos (cacheDir/scans)
+ * and locally cached recent external PDFs (filesDir/recent_pdfs).
  */
 class SahlFileProvider : ContentProvider() {
     override fun onCreate() = true
 
+    private fun isSafeSegment(seg: String?): Boolean =
+        !seg.isNullOrBlank() && !seg.contains('/') && !seg.contains('\\') && !seg.contains("..")
+
     private fun resolve(uri: Uri): File? {
         val ctx = context ?: return null
-        val name = uri.lastPathSegment ?: return null
-        if (name.contains('/') || name.contains("..")) return null
-        val dir = File(ctx.cacheDir, "scans").apply { mkdirs() }
-        return File(dir, name)
+        val segs = uri.pathSegments
+        return when {
+            segs.size == 1 && isSafeSegment(segs[0]) -> {
+                val dir = File(ctx.cacheDir, "scans").apply { mkdirs() }
+                File(dir, segs[0])
+            }
+            segs.size == 3 && segs[0] == RECENT_DIR && isSafeSegment(segs[1]) && isSafeSegment(segs[2]) -> {
+                val dir = File(File(ctx.filesDir, "recent_pdfs"), segs[1]).apply { mkdirs() }
+                File(dir, segs[2])
+            }
+            else -> null
+        }
     }
 
-    override fun getType(uri: Uri) = "image/jpeg"
+    override fun getType(uri: Uri): String =
+        if (uri.pathSegments.firstOrNull() == RECENT_DIR) "application/pdf" else "image/jpeg"
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val file = resolve(uri) ?: return null
@@ -65,7 +78,18 @@ class SahlFileProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
 
     companion object {
+        private const val RECENT_DIR = "recent"
+
+        fun authority(c: Context): String = "${c.packageName}.scanprovider"
+
         fun uriFor(c: Context, file: File): Uri =
-            Uri.Builder().scheme("content").authority("${c.packageName}.scanprovider").appendPath(file.name).build()
+            Uri.Builder().scheme("content").authority(authority(c)).appendPath(file.name).build()
+
+        fun recentPdfUriFor(c: Context, hash: String, fileName: String): Uri =
+            Uri.Builder().scheme("content").authority(authority(c))
+                .appendPath(RECENT_DIR)
+                .appendPath(hash)
+                .appendPath(fileName)
+                .build()
     }
 }

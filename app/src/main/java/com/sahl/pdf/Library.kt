@@ -42,21 +42,34 @@ object Library {
     }
 
     private fun save(c: Context, books: List<Book>) {
+        val kept = books.sortedByDescending { it.opened }.take(MAX)
         val arr = JSONArray()
-        books.sortedByDescending { it.opened }.take(MAX).forEach { b ->
+        kept.forEach { b ->
             arr.put(JSONObject().apply {
                 put("key", b.key); put("uri", b.uri); put("name", b.name); put("size", b.size)
                 put("pages", b.pages); put("page", b.page); put("opened", b.opened)
             })
         }
         prefs(c).edit().putString("books", arr.toString()).apply()
+        pruneRecentDirs(c, kept)
     }
 
     fun get(c: Context, key: String) = all(c).firstOrNull { it.key == key }
 
     fun upsert(c: Context, book: Book) {
-        val rest = all(c).filter { it.key != book.key }
+        val rest = all(c).filter { it.key != book.key && it.uri != book.uri }
         save(c, rest + book)
+    }
+
+    fun updateBookMeta(c: Context, key: String, newUri: String? = null, newSize: Long? = null) {
+        val existing = get(c, key) ?: return
+        val updated = existing.copy(
+            uri = newUri ?: existing.uri,
+            size = if (newSize != null && newSize > 0L) newSize else existing.size,
+        )
+        if (updated == existing) return
+        val rest = all(c).filter { it.key != key && (newUri == null || it.uri != newUri) }
+        save(c, rest + updated)
     }
 
     fun setPage(c: Context, key: String, page: Int, pages: Int) {
@@ -67,6 +80,7 @@ object Library {
     fun remove(c: Context, key: String) {
         save(c, all(c).filter { it.key != key })
         thumb(c, key).delete()
+        recentPdfDir(c, key).deleteRecursively()
     }
 
     fun thumb(c: Context, key: String): File {
@@ -74,8 +88,71 @@ object Library {
         return File(dir, sha1(key) + ".jpg")
     }
 
+    private fun recentPdfDir(c: Context, key: String): File =
+        File(File(c.filesDir, "recent_pdfs"), sha1(key))
+
+    private fun pruneRecentDirs(c: Context, kept: List<Book>) {
+        val root = File(c.filesDir, "recent_pdfs")
+        val dirs = root.listFiles() ?: return
+        val keepHashes = kept.mapTo(HashSet(kept.size)) { sha1(it.key) }
+        for (d in dirs) {
+            if (d.isDirectory && d.name !in keepHashes) {
+                runCatching { d.deleteRecursively() }
+            }
+        }
+    }
+
     /** Stable identity for a document: name + size when known (same file via different apps), else the uri. */
     fun keyFor(uri: Uri, name: String, size: Long) = if (size > 0 && name.isNotBlank()) "$name|$size" else uri.toString()
+
+    internal fun keyFor(uri: String, name: String, size: Long) =
+        if (size > 0 && name.isNotBlank()) "$name|$size" else uri
+
+    private fun normalizedDocName(name: String): String =
+        name.trim().lowercase().removeSuffix(".pdf").trim()
+
+    /**
+     * Resolves a stable document key against existing [books] so bookmarks, notes, and reading
+     * positions are preserved across in-place edits, provider differences, or missing size metadata,
+     * and duplicate Recent entries are avoided.
+     */
+    fun resolveKey(
+        books: List<Book>,
+        hintKey: String?,
+        uri: String,
+        name: String,
+        size: Long,
+        hasMetadata: (String) -> Boolean = { false },
+    ): String {
+        if (!hintKey.isNullOrBlank() && books.any { it.key == hintKey }) return hintKey
+        val computed = keyFor(uri, name, size)
+        if (books.any { it.key == computed }) return computed
+
+        val sameUri = books.filter { it.uri == uri }
+        if (sameUri.isNotEmpty()) {
+            return (sameUri.firstOrNull { hasMetadata(it.key) } ?: sameUri.first()).key
+        }
+
+        val norm = normalizedDocName(name)
+        if (norm.isNotEmpty()) {
+            val sameName = books.filter { b ->
+                normalizedDocName(b.name) == norm &&
+                    (size <= 0L || b.size <= 0L || b.size == size)
+            }
+            sameName.firstOrNull { hasMetadata(it.key) }?.let { return it.key }
+            if (sameName.size == 1) return sameName[0].key
+        }
+        return computed
+    }
+
+    fun hasSavedMetadata(c: Context, docKey: String): Boolean {
+        val h = sha1(docKey)
+        return bookmarkPrefs(c).contains(h) ||
+            notePrefs(c).contains(h) ||
+            inkPrefs(c).contains(h) ||
+            shapePrefs(c).contains(h) ||
+            sigPlacementPrefs(c).contains(h)
+    }
 
     fun describe(c: Context, uri: Uri): Pair<String, Long> {
         var name = ""
@@ -97,9 +174,82 @@ object Library {
         return name to size
     }
 
-    fun keepAccess(c: Context, uri: Uri, flags: Int) {
-        if (flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) return
-        try { c.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
+    fun keepAccess(c: Context, uri: Uri, flags: Int): Boolean {
+        if (uri.scheme != "content") return false
+        if (flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) {
+            try { c.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
+        }
+        return try {
+            c.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+        } catch (_: Exception) { false }
+    }
+
+    fun needsLocalCopy(
+        scheme: String?,
+        authority: String?,
+        packageName: String,
+        hasPersistablePermission: Boolean,
+    ): Boolean {
+        if (scheme != "content") return false
+        if (hasPersistablePermission) return false
+        if (authority.isNullOrBlank()) return false
+        if (authority == android.provider.MediaStore.AUTHORITY) return false
+        if (authority == "$packageName.scanprovider") return false
+        return true
+    }
+
+    fun sanitizePdfFileName(name: String): String {
+        val cleaned = name.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("""[\\/:*?"<>|\u0000-\u001F]+"""), "_")
+            .replace("..", "_")
+            .trim()
+        val base = cleaned.ifBlank { "document.pdf" }
+        return if (base.lowercase().endsWith(".pdf")) base else "$base.pdf"
+    }
+
+    private const val MAX_LOCAL_COPY_BYTES = 100L * 1024L * 1024L
+
+    fun cacheLocalCopy(c: Context, uri: Uri, key: String, displayName: String): Pair<Uri, Long>? {
+        val hash = sha1(key)
+        val safeName = sanitizePdfFileName(displayName)
+        val dir = File(File(c.filesDir, "recent_pdfs"), hash).apply { mkdirs() }
+        val dst = File(dir, safeName)
+        if (dst.exists() && dst.length() > 0L) {
+            return SahlFileProvider.recentPdfUriFor(c, hash, safeName) to dst.length()
+        }
+        val tmp = File(dir, "$safeName.tmp")
+        return try {
+            val inp = c.contentResolver.openInputStream(uri) ?: return null
+            var total = 0L
+            inp.use { src ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(32768)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_LOCAL_COPY_BYTES) {
+                            runCatching { tmp.delete() }
+                            return null
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total <= 0L) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                tmp.inputStream().use { s -> dst.outputStream().use { o -> s.copyTo(o) } }
+                runCatching { tmp.delete() }
+            }
+            SahlFileProvider.recentPdfUriFor(c, hash, safeName) to total
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            null
+        }
     }
 
     // ---- bookmarks ---------------------------------------------------------------------

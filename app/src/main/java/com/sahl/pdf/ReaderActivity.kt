@@ -71,6 +71,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private var name = ""
     private var size = -1L
     private var key = ""
+    private var hasPersistableAccess = false
     private var docPassword: String? = null
     private var embeddedAnnotations: List<EmbeddedAnnotation> = emptyList()
     private var pendingEmbeddedEdit: ((java.io.OutputStream) -> Boolean)? = null
@@ -115,10 +116,13 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val target = documentUri(intent)
         if (target == null) { finish(); return }
         uri = target
-        Library.keepAccess(this, uri, intent.flags)
+        hasPersistableAccess = Library.keepAccess(this, uri, intent.flags)
         val (n, s) = Library.describe(this, uri)
         name = n; size = s
-        key = Library.keyFor(uri, name, size)
+        val hintKey = intent.getStringExtra(EXTRA_BOOK_KEY)
+        key = Library.resolveKey(Library.all(this), hintKey, uri.toString(), name, size) {
+            Library.hasSavedMetadata(this, it)
+        }
 
         buildUi()
         applyPrefs()
@@ -606,6 +610,18 @@ class ReaderActivity : Activity(), PdfView.Listener {
         reloadEmbeddedAnnotations()
         updateLabel(start)
         Library.upsert(this, Book(key, uri.toString(), name, size, d.pageCount, start, System.currentTimeMillis()))
+        if (Library.needsLocalCopy(uri.scheme, uri.authority, packageName, hasPersistableAccess)) {
+            val appCtx = applicationContext
+            val srcUri = uri
+            val docKey = key
+            val docName = name
+            Thread({
+                val cached = Library.cacheLocalCopy(appCtx, srcUri, docKey, docName)
+                if (cached != null) {
+                    Library.updateBookMeta(appCtx, docKey, newUri = cached.first.toString(), newSize = cached.second)
+                }
+            }, "sahl-cache-recent").start()
+        }
         val thumb = Library.thumb(this, key)
         if (!thumb.exists()) {
             val w = dp(96)
@@ -894,7 +910,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         addRow(R.string.signature_pad) { showSignaturePicker() }
         addRow(R.string.save_annotated) { startExportAnnotated() }
         addRow(R.string.organize_pages) {
-            startActivity(Intent(this, OrganizePagesActivity::class.java)
+            startSafely(Intent(this, OrganizePagesActivity::class.java)
                 .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 .putExtra(OrganizePagesActivity.EXTRA_NAME, name)
                 .putExtra(OrganizePagesActivity.EXTRA_PASSWORD, docPassword))
@@ -1458,6 +1474,11 @@ class ReaderActivity : Activity(), PdfView.Listener {
             progress.visibility = View.GONE
             r.onSuccess { d ->
                 doc = d
+                val updatedSize = Library.describe(this, uri).second
+                if (updatedSize > 0L) {
+                    size = updatedSize
+                    Library.updateBookMeta(this, key, newSize = updatedSize)
+                }
                 val p = curPage.coerceIn(0, d.pageCount - 1)
                 seek.max = d.pageCount - 1
                 pdfView.setDocument(d, p)
@@ -2596,5 +2617,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val d = doc
         doc = null
         renderer.shutdown { d?.close() }
+    }
+
+    companion object {
+        const val EXTRA_BOOK_KEY = "book_key"
     }
 }
