@@ -21,4 +21,18 @@ class EmbeddedAnnotationsTest {
         assertEquals(0.9f, r90.right, 1e-4f)
         assertEquals(0.9f, r90.bottom, 1e-4f)
     }
+
+    @Test
+    fun fromNormRect_roundTripsAcrossAllRotations() {
+        val box = floatArrayOf(10f, 20f, 210f, 420f)
+        val src = floatArrayOf(50f, 100f, 130f, 260f)
+        for (rot in listOf(0, 90, 180, 270)) {
+            val norm = EmbeddedAnnotations.toNormRect(src[0], src[1], src[2], src[3], box[0], box[1], box[2], box[3], rot)
+            val back = EmbeddedAnnotations.fromNormRect(norm, box[0], box[1], box[2], box[3], rot)
+            assertEquals(src[0], back[0], 1e-2f)
+            assertEquals(src[1], back[1], 1e-2f)
+            assertEquals(src[2], back[2], 1e-2f)
+            assertEquals(src[3], back[3], 1e-2f)
+        }
+    }
 }

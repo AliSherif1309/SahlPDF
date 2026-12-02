@@ -174,6 +174,8 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
         }
         toolsRow.addView(toolCard(R.string.merge_pdfs) { startActivity(Intent(this, MergeActivity::class.java)) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        toolsRow.addView(toolCard(R.string.wifi_transfer) { showWifiTransfer() },
             LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(toolsRow)
 
@@ -187,14 +189,6 @@ class MainActivity : Activity() {
         tabs.addView(tabRecent)
         tabs.addView(tabDevice, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         tabs.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        if (Ui.isTv(this)) {
-            val sendBtn = tab(R.string.send_from_phone) { showWifiTransfer() }.apply {
-                Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold)
-                setTextColor(pal.accent)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-            tabs.addView(sendBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        }
         val selectBtn = tab(R.string.select_mode) { toggleMultiSelect(!multiSelect) }.apply {
             Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold)
             setTextColor(pal.text)
@@ -605,27 +599,41 @@ class MainActivity : Activity() {
         }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(24), dp(12), dp(24), dp(8))
         }
         box.addView(TextView(this).apply {
             text = getString(R.string.send_from_phone_desc)
             textSize = 14f
+            gravity = Gravity.CENTER
             setTextColor(pal.sub)
         })
+        val qrSize = dp(180)
+        val qrBmp = runCatching { QrCode.generate("${transfer.url}/?code=${transfer.code}", qrSize) }.getOrNull()
+        if (qrBmp != null) {
+            box.addView(ImageView(this).apply {
+                setImageBitmap(qrBmp)
+                background = Ui.rounded(Color.WHITE, dp(14).toFloat(), dp(1), pal.divider)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+            }, LinearLayout.LayoutParams(qrSize + dp(16), qrSize + dp(16)).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(6)
+            })
+        }
         box.addView(TextView(this).apply {
             text = transfer.url
-            textSize = 18f
+            textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(pal.accent)
             setTextIsSelectable(true)
-            setPadding(0, dp(10), 0, dp(4))
+            setPadding(0, dp(6), 0, dp(2))
         })
         box.addView(TextView(this).apply {
             text = transfer.code
-            textSize = 32f
+            textSize = 30f
             typeface = Typeface.MONOSPACE
             setTextColor(pal.gold)
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(2), 0, dp(6))
         })
         statusView = TextView(this).apply {
             text = getString(R.string.received_count, 0)
@@ -635,7 +643,7 @@ class MainActivity : Activity() {
         box.addView(statusView)
 
         AlertDialog.Builder(this)
-            .setTitle(R.string.send_from_phone)
+            .setTitle(R.string.wifi_transfer)
             .setView(box)
             .setPositiveButton(android.R.string.ok, null)
             .setOnDismissListener { transfer.stop() }

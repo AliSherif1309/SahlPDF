@@ -52,7 +52,7 @@ class OrganizePagesActivity : Activity() {
     private val selected = LinkedHashSet<Int>()
 
     private var pendingExportPages: List<PdfTools.PageSpec>? = null
-    private var pendingCompress: Pair<Int, Int>? = null // maxSidePx to jpegQuality
+    private var pendingCompress: PdfTools.CompressPreset? = null
     private var pendingTreeMode: TreeMode = TreeMode.SPLIT_WHOLE
     private var pendingSplitChunk = 1
 
@@ -364,11 +364,15 @@ class OrganizePagesActivity : Activity() {
 
     private fun askCompressLevel() {
         val levels = arrayOf(
-            getString(R.string.compress_high),
-            getString(R.string.compress_medium),
-            getString(R.string.compress_low),
+            getString(R.string.compress_email),
+            getString(R.string.compress_balanced),
+            getString(R.string.compress_high_quality),
         )
-        val presets = arrayOf(900 to 50, 1200 to 68, 1600 to 82)
+        val presets = arrayOf(
+            PdfTools.CompressPreset.EMAIL,
+            PdfTools.CompressPreset.BALANCED,
+            PdfTools.CompressPreset.HIGH_QUALITY,
+        )
         AlertDialog.Builder(this)
             .setTitle(R.string.compress_pdf)
             .setItems(levels) { _, which ->
@@ -419,10 +423,17 @@ class OrganizePagesActivity : Activity() {
             progress.visibility = View.VISIBLE
             Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
             io.execute {
+                var beforeBytes = Library.describe(this, uri).second
+                if (beforeBytes <= 0L) {
+                    beforeBytes = try {
+                        contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    } catch (_: Throwable) { -1L }
+                }
+                var afterBytes = -1L
                 val ok = try {
                     contentResolver.openOutputStream(outUri)?.use { os ->
-                        if (comp != null) PdfTools.compressPdf(d, comp.first, comp.second, os)
-                        else if (specs != null) PdfTools.exportOrganized(d, specs, os)
+                        if (comp != null) afterBytes = PdfTools.compressPdf(this, d, comp, os)
+                        else if (specs != null) PdfTools.exportOrganized(this, uri, password, specs, os)
                     } ?: error("Cannot write")
                     true
                 } catch (_: Throwable) { false }
@@ -430,8 +441,17 @@ class OrganizePagesActivity : Activity() {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
                     if (ok) {
+                        val msg = if (comp != null && beforeBytes > 0L && afterBytes > 0L) {
+                            val beforeStr = android.text.format.Formatter.formatShortFileSize(this, beforeBytes)
+                            val afterStr = android.text.format.Formatter.formatShortFileSize(this, afterBytes)
+                            val pct = (((beforeBytes - afterBytes) * 100L) / beforeBytes).toInt()
+                            val delta = if (pct >= 0) "-$pct%" else "+${-pct}%"
+                            getString(R.string.compress_result, beforeStr, afterStr, delta)
+                        } else {
+                            getString(R.string.saved_pdf)
+                        }
                         AlertDialog.Builder(this)
-                            .setMessage(R.string.saved_pdf)
+                            .setMessage(msg)
                             .setPositiveButton(R.string.open) { _, _ ->
                                 startActivity(Intent(this, ReaderActivity::class.java).setData(outUri))
                                 finish()
@@ -460,14 +480,11 @@ class OrganizePagesActivity : Activity() {
                 val ok = try {
                     if (mode == TreeMode.SPLIT_WHOLE) {
                         val chunks = snapshot.chunked(chunk)
-                        for ((idx, part) in chunks.withIndex()) {
+                        count = PdfTools.exportOrganizedChunks(this, uri, password, chunks) { idx ->
                             val fileName = "${baseName()}_part_${idx + 1}.pdf"
                             val created = DocumentsContract.createDocument(contentResolver, docTreeUri, "application/pdf", fileName)
-                                ?: continue
-                            contentResolver.openOutputStream(created)?.use { os ->
-                                PdfTools.exportOrganized(d, part, os)
-                            }
-                            count++
+                                ?: return@exportOrganizedChunks null
+                            contentResolver.openOutputStream(created)
                         }
                     } else {
                         for ((idx, spec) in selSnapshot.withIndex()) {

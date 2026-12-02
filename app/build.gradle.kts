@@ -45,7 +45,7 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = if (ks != null) signingConfigs.getByName("sahl") else signingConfigs.getByName("debug")
+            if (ks != null) signingConfig = signingConfigs.getByName("sahl")
         }
     }
 
@@ -79,6 +79,8 @@ dependencies {
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
     // Apache-2.0 PDFBox-Android for reading & editing native embedded PDF annotations (Xodo, Adobe, etc.).
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Apache-2.0 ZXing Core for QR code generation in Wi-Fi Transfer Pro.
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
 }

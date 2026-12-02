@@ -205,16 +205,12 @@ class MergeActivity : Activity() {
             progress.visibility = View.VISIBLE
             Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
             io.execute {
-                val docs = ArrayList<PdfDoc>()
                 val ok = try {
-                    for (it in snapshot) docs += PdfDoc.open(this, it.uri, null)
                     contentResolver.openOutputStream(outUri)?.use { os ->
-                        PdfTools.merge(docs, os)
+                        PdfTools.merge(this, snapshot.map { it.uri }, os)
                     } ?: error("Cannot write")
                     true
-                } catch (_: Throwable) { false } finally {
-                    docs.forEach { try { it.close() } catch (_: Throwable) {} }
-                }
+                } catch (_: Throwable) { false }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE

@@ -36,7 +36,7 @@ jobs:
             export KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
             echo "SIGNED=1" >> "$GITHUB_ENV"
           else
-            echo "::warning::KEYSTORE_B64 is not set: building with the debug key (not publishable)."
+            echo "::warning::KEYSTORE_B64 is not set: building unsigned release APKs (not publishable)."
           fi
           gradle assembleRelease --no-daemon 2>&1 | tee build.log || {
             grep -E "^e: |error:|What went wrong|Error:" -A2 build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
@@ -46,8 +46,13 @@ jobs:
           d=app/build/outputs/apk/release
           ls -la "$d"
           VER="v1.$GITHUB_RUN_NUMBER"
-          cp "$d"/app-universal-release.apk "out/SahlPDF-$VER.apk"
-          for abi in armeabi-v7a arm64-v8a x86 x86_64; do cp "$d"/app-$abi-release.apk "out/SahlPDF-$abi-$VER.apk"; done
+          if [ -f "$d/app-universal-release.apk" ]; then
+            cp "$d"/app-universal-release.apk "out/SahlPDF-$VER.apk"
+            for abi in armeabi-v7a arm64-v8a x86 x86_64; do cp "$d"/app-$abi-release.apk "out/SahlPDF-$abi-$VER.apk"; done
+          else
+            cp "$d"/app-universal-release-unsigned.apk "out/SahlPDF-$VER.apk"
+            for abi in armeabi-v7a arm64-v8a x86 x86_64; do cp "$d"/app-$abi-release-unsigned.apk "out/SahlPDF-$abi-$VER.apk"; done
+          fi
       - name: Updater metadata
         env:
           MSG: ${{ github.event.head_commit.message || github.event.pull_request.title }}
