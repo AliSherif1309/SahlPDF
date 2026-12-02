@@ -17,4 +17,14 @@ class PdfToolsTest {
         assertEquals(emptyList<Int>(), PdfTools.parsePageRanges("", 10))
         assertEquals(emptyList<Int>(), PdfTools.parsePageRanges("1-3", 0))
     }
+
+    @Test
+    fun compressPreset_ordersQualityAndResolution() {
+        assertEquals(3, PdfTools.CompressPreset.entries.size)
+        val e = PdfTools.CompressPreset.EMAIL
+        val b = PdfTools.CompressPreset.BALANCED
+        val h = PdfTools.CompressPreset.HIGH_QUALITY
+        assertEquals(true, e.maxSidePx < b.maxSidePx && b.maxSidePx < h.maxSidePx)
+        assertEquals(true, e.jpegQuality < b.jpegQuality && b.jpegQuality < h.jpegQuality)
+    }
 }

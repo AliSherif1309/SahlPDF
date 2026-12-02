@@ -31,7 +31,9 @@ import kotlin.math.roundToInt
 @SuppressLint("ViewConstructor")
 class PdfView(context: Context, private val renderer: Renderer) : View(context) {
 
-    enum class ToolMode { NONE, HIGHLIGHT, PEN, MARKER, RECT, CIRCLE, ARROW, TEXT, ERASER, STICKY }
+    enum class ToolMode { NONE, HIGHLIGHT, PEN, MARKER, RECT, CIRCLE, ARROW, TEXT, ERASER, STICKY, SIGNATURE }
+
+    enum class ReadingTheme { LIGHT, NIGHT, SEPIA, EMERALD }
 
     interface Listener {
         fun onPageChanged(page: Int, count: Int)
@@ -50,6 +52,10 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         fun onShapeMoved(id: String, x1: Float, y1: Float, x2: Float, y2: Float)
         fun onEmbeddedAnnotationTap(entry: EmbeddedAnnotation)
         fun onHighlightDragged(page: Int, text: String, rects: List<NormRect>)
+        fun onSignaturePlaceTap(page: Int, nx: Float, ny: Float)
+        fun onSignatureTap(sig: Library.SignaturePlacement)
+        fun onSignatureMoved(id: String, rect: NormRect)
+        fun onFormFieldTap(field: FormField)
     }
 
     var listener: Listener? = null
@@ -104,6 +110,8 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     private var annotations: List<Library.AnnotationEntry> = emptyList()
     private var inks: List<Library.InkStroke> = emptyList()
     private var shapes: List<Library.ShapeEntry> = emptyList()
+    private var signatures: List<Library.SignaturePlacement> = emptyList()
+    private var formFields: List<FormField> = emptyList()
     var selection: TextSelection? = null; private set
     var toolMode = ToolMode.NONE
     var penColor: Int = 0xFF0E6B4E.toInt()
@@ -156,14 +164,36 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     var selectionColor: Int
         get() = selPaint.color
         set(v) { selPaint.color = v; invalidate() }
+    private val formPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x550E6B4E
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * dp
+    }
+    private val formFillPaint = Paint().apply { color = 0x140E6B4E }
     private val dst = RectF()
 
-    var night = false
+    var readingTheme = ReadingTheme.LIGHT
         set(v) {
             field = v
-            pagePaint.colorFilter = if (v) ColorMatrixColorFilter(INVERT) else null
-            placeholder.color = if (v) Color.rgb(28, 28, 28) else Color.WHITE
+            pagePaint.colorFilter = when (v) {
+                ReadingTheme.LIGHT -> null
+                ReadingTheme.NIGHT -> ColorMatrixColorFilter(INVERT)
+                ReadingTheme.SEPIA -> ColorMatrixColorFilter(SEPIA_MATRIX)
+                ReadingTheme.EMERALD -> ColorMatrixColorFilter(EMERALD_MATRIX)
+            }
+            placeholder.color = when (v) {
+                ReadingTheme.LIGHT -> Color.WHITE
+                ReadingTheme.NIGHT -> Color.rgb(28, 28, 28)
+                ReadingTheme.SEPIA -> Color.rgb(245, 236, 215)
+                ReadingTheme.EMERALD -> Color.rgb(224, 240, 232)
+            }
             invalidate()
+        }
+
+    var night: Boolean
+        get() = readingTheme == ReadingTheme.NIGHT
+        set(v) {
+            readingTheme = if (v) ReadingTheme.NIGHT else ReadingTheme.LIGHT
         }
 
     var paperBg = Color.rgb(0x3A, 0x3F, 0x3C)
@@ -205,6 +235,16 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
     fun setShapes(list: List<Library.ShapeEntry>) {
         shapes = list
+        invalidate()
+    }
+
+    fun setSignatures(list: List<Library.SignaturePlacement>) {
+        signatures = list
+        invalidate()
+    }
+
+    fun setFormFields(list: List<FormField>) {
+        formFields = list
         invalidate()
     }
 
@@ -403,7 +443,23 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
     private fun drawHighlights(canvas: Canvas, pageIdx: Int, pageDst: RectF) {
         val crop = cropFor(pageIdx)
-        overlay.drawPageOverlays(canvas, pageIdx, pageDst, crop, annotations, inks, shapes, night = night)
+        val cw = max(0.05f, crop.width)
+        val ch = max(0.05f, crop.height)
+        for (ff in formFields) {
+            if (ff.page != pageIdx) continue
+            val rl = ((ff.bounds.left - crop.left) / cw).coerceIn(0f, 1f)
+            val rt = ((ff.bounds.top - crop.top) / ch).coerceIn(0f, 1f)
+            val rr = ((ff.bounds.right - crop.left) / cw).coerceIn(0f, 1f)
+            val rb = ((ff.bounds.bottom - crop.top) / ch).coerceIn(0f, 1f)
+            if (rr <= rl || rb <= rt) continue
+            val fl = pageDst.left + rl * pageDst.width()
+            val ft = pageDst.top + rt * pageDst.height()
+            val fr = pageDst.left + rr * pageDst.width()
+            val fb = pageDst.top + rb * pageDst.height()
+            canvas.drawRect(fl, ft, fr, fb, formFillPaint)
+            canvas.drawRect(fl, ft, fr, fb, formPaint)
+        }
+        overlay.drawPageOverlays(canvas, pageIdx, pageDst, crop, annotations, inks, shapes, night = night, signatures = signatures)
         if (hlDragPage == pageIdx && hlPreviewRects.isNotEmpty()) {
             overlay.drawNormRects(canvas, pageDst, crop, hlPreviewRects, penColor, night = night)
         }
@@ -572,6 +628,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     private var selGen = 0
     private var movingStickyId: String? = null
     private var movingShapeId: String? = null
+    private var movingSignatureId: String? = null
     private var moveLastNx = 0f
     private var moveLastNy = 0f
 
@@ -608,11 +665,11 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean { stopMotion(); return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (scaling || selectingDrag || movingStickyId != null || movingShapeId != null) return true
+            if (scaling || selectingDrag || movingStickyId != null || movingShapeId != null || movingSignatureId != null) return true
             sx += dx; sy += dy; clamp(); notifyPage(); invalidate(); return true
         }
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (scaling || selectingDrag || movingStickyId != null || movingShapeId != null) return true
+            if (scaling || selectingDrag || movingStickyId != null || movingShapeId != null || movingSignatureId != null) return true
             if (flowMode != FlowMode.VERTICAL && zoom <= 1.01f) {
                 val l = layout ?: return true
                 val cur = l.pageAt((sx + width * 0.5f) / zoom, (sy + height * 0.5f) / zoom)
@@ -651,10 +708,15 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                 moveLastNx = nx; moveLastNy = ny
                 return
             }
+            val sigHit = signatures.firstOrNull { s -> s.page == p && hitNorm(nx, ny, s.rect, 0.025f) }
+            if (sigHit != null) {
+                movingSignatureId = sigHit.id
+                moveLastNx = nx; moveLastNy = ny
+                return
+            }
             val gen = ++selGen
-            renderer.call({ d.selectWordAt(p, nx, ny) }) { r ->
-                if (gen != selGen || doc !== d) return@call
-                val sel = r.getOrNull() ?: return@call
+            d.selectWordAtAsync(renderer, p, nx, ny) { sel ->
+                if (gen != selGen || doc !== d || sel == null) return@selectWordAtAsync
                 selection = sel
                 selectAnchorChar = sel.startChar
                 selectPage = p
@@ -682,6 +744,20 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                 }
                 if (toolMode == ToolMode.TEXT) {
                     listener?.onTextTap(p, nx, ny)
+                    return true
+                }
+                if (toolMode == ToolMode.SIGNATURE) {
+                    listener?.onSignaturePlaceTap(p, nx, ny)
+                    return true
+                }
+                val sigHit = signatures.firstOrNull { s -> s.page == p && hitNorm(nx, ny, s.rect, 0.02f) }
+                if (sigHit != null) {
+                    listener?.onSignatureTap(sigHit)
+                    return true
+                }
+                val ffHit = formFields.firstOrNull { ff -> ff.page == p && hitNorm(nx, ny, ff.bounds, 0.015f) }
+                if (ffHit != null) {
+                    listener?.onFormFieldTap(ffHit)
                     return true
                 }
                 val shapeHit = shapes.firstOrNull { s ->
@@ -785,10 +861,10 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                                 selInFlight = true
                                 val p = hlDragPage; val x1 = hlX1; val y1 = hlY1; val x2 = hlX2; val y2 = hlY2
                                 val gen = ++selGen
-                                renderer.call({ d.highlightDrag(p, x1, y1, x2, y2, rtl) }) { r ->
+                                d.highlightDragAsync(renderer, p, x1, y1, x2, y2, rtl) { sel ->
                                     selInFlight = false
                                     if (gen == selGen && doc === d && hlDragPage == p) {
-                                        hlPreviewRects = r.getOrNull()?.rects ?: emptyList()
+                                        hlPreviewRects = sel?.rects ?: emptyList()
                                         invalidate()
                                     }
                                 }
@@ -807,8 +883,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                             if (ann != null) listener?.onAnnotationTap(ann)
                             return true
                         }
-                        renderer.call({ d.highlightDrag(p, x1, y1, x2, y2, rtl) }) { r ->
-                            val sel = r.getOrNull()
+                        d.highlightDragAsync(renderer, p, x1, y1, x2, y2, rtl) { sel ->
                             if (doc === d && sel != null && sel.rects.isNotEmpty()) {
                                 listener?.onHighlightDragged(p, sel.text, sel.rects)
                             }
@@ -903,7 +978,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
             }
         }
 
-        if (movingStickyId != null || movingShapeId != null) {
+        if (movingStickyId != null || movingShapeId != null || movingSignatureId != null) {
             if (event.actionMasked == MotionEvent.ACTION_MOVE) {
                 val hit = hitTestPage(event.x, event.y)
                 if (hit != null) {
@@ -926,6 +1001,17 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                             )
                         }
                     }
+                    movingSignatureId?.let { id ->
+                        signatures = signatures.map { s ->
+                            if (s.id != id) s else {
+                                val w = s.rect.width
+                                val h = s.rect.height
+                                val nl = (s.rect.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                                val nt = (s.rect.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                                s.copy(rect = NormRect(nl, nt, (nl + w).coerceAtMost(1f), (nt + h).coerceAtMost(1f)))
+                            }
+                        }
+                    }
                     invalidate()
                 }
                 return true
@@ -937,8 +1023,12 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                 movingShapeId?.let { id ->
                     shapes.firstOrNull { it.id == id }?.let { listener?.onShapeMoved(id, it.x1, it.y1, it.x2, it.y2) }
                 }
+                movingSignatureId?.let { id ->
+                    signatures.firstOrNull { it.id == id }?.let { listener?.onSignatureMoved(id, it.rect) }
+                }
                 movingStickyId = null
                 movingShapeId = null
+                movingSignatureId = null
                 invalidate()
                 return true
             }
@@ -967,18 +1057,18 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                     val (p, nx, ny) = hit
                     val gen = ++selGen
                     selInFlight = true
-                    val callBlock: () -> TextSelection? = if (dragHandle != 0) {
-                        { d.selectBetween(p, curSel.startChar, curSel.endChar, nx, ny, moveStart = dragHandle == 1) }
-                    } else {
-                        { d.selectRange(p, selectAnchorChar, nx, ny) }
-                    }
-                    renderer.call(callBlock) { r ->
+                    val onResult: (TextSelection?) -> Unit = { updated ->
                         selInFlight = false
-                        if (gen != selGen || doc !== d || selection == null) return@call
-                        val updated = r.getOrNull() ?: return@call
-                        selection = updated
-                        listener?.onSelectionChanged(updated)
-                        invalidate()
+                        if (gen == selGen && doc === d && selection != null && updated != null) {
+                            selection = updated
+                            listener?.onSelectionChanged(updated)
+                            invalidate()
+                        }
+                    }
+                    if (dragHandle != 0) {
+                        d.selectBetweenAsync(renderer, p, curSel.startChar, curSel.endChar, nx, ny, moveStart = dragHandle == 1, onResult)
+                    } else {
+                        d.selectRangeAsync(renderer, p, selectAnchorChar, nx, ny, onResult)
                     }
                 }
             }
@@ -1050,6 +1140,18 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
             -1f, 0f, 0f, 0f, 255f,
             0f, -1f, 0f, 0f, 255f,
             0f, 0f, -1f, 0f, 255f,
+            0f, 0f, 0f, 1f, 0f,
+        ))
+        private val SEPIA_MATRIX = ColorMatrix(floatArrayOf(
+            0.96f, 0f, 0f, 0f, 0f,
+            0f, 0.91f, 0f, 0f, 0f,
+            0f, 0f, 0.78f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f,
+        ))
+        private val EMERALD_MATRIX = ColorMatrix(floatArrayOf(
+            0.86f, 0f, 0f, 0f, 0f,
+            0f, 0.95f, 0f, 0f, 0f,
+            0f, 0f, 0.89f, 0f, 0f,
             0f, 0f, 0f, 1f, 0f,
         ))
 

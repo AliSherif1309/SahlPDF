@@ -387,6 +387,143 @@ object Library {
         return next
     }
 
+    // ---- saved signatures & per-doc placements -----------------------------------------
+
+    data class SavedSignature(
+        val id: String,
+        val name: String,
+        val color: Int,
+        val strokes: List<List<Float>>, // each stroke is normalized [0..1] inside signature pad
+    )
+
+    data class SignaturePlacement(
+        val id: String,
+        val page: Int,
+        val rect: NormRect,
+        val color: Int,
+        val strokes: List<List<Float>>,
+        val stampText: String = "",
+    )
+
+    private fun sigTemplatePrefs(c: Context) = c.getSharedPreferences("sahl_pdf_signatures", Context.MODE_PRIVATE)
+    private fun sigPlacementPrefs(c: Context) = c.getSharedPreferences("sahl_pdf_sig_placements", Context.MODE_PRIVATE)
+
+    fun savedSignatures(c: Context): List<SavedSignature> {
+        val raw = sigTemplatePrefs(c).getString("templates", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val sa = o.getJSONArray("strokes")
+                val strokes = (0 until sa.length()).map { j ->
+                    val pa = sa.getJSONArray(j)
+                    (0 until pa.length()).map { k -> pa.getDouble(k).toFloat() }
+                }
+                SavedSignature(o.getString("id"), o.optString("name"), o.optInt("color", 0xFF111C18.toInt()), strokes)
+            }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    private fun saveSavedSignatures(c: Context, list: List<SavedSignature>) {
+        val arr = JSONArray()
+        list.forEach { s ->
+            val sa = JSONArray()
+            s.strokes.forEach { pts ->
+                val pa = JSONArray()
+                pts.forEach { pa.put(it.toDouble()) }
+                sa.put(pa)
+            }
+            arr.put(JSONObject().apply {
+                put("id", s.id); put("name", s.name); put("color", s.color); put("strokes", sa)
+            })
+        }
+        sigTemplatePrefs(c).edit().putString("templates", arr.toString()).apply()
+    }
+
+    fun addSavedSignature(c: Context, name: String, color: Int, strokes: List<List<Float>>): SavedSignature {
+        val item = SavedSignature(java.util.UUID.randomUUID().toString(), name, color, strokes)
+        saveSavedSignatures(c, savedSignatures(c) + item)
+        return item
+    }
+
+    fun removeSavedSignature(c: Context, id: String): List<SavedSignature> {
+        val next = savedSignatures(c).filter { it.id != id }
+        saveSavedSignatures(c, next)
+        return next
+    }
+
+    fun signatures(c: Context, docKey: String): List<SignaturePlacement> {
+        val raw = sigPlacementPrefs(c).getString(sha1(docKey), null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val r = o.getJSONObject("rect")
+                val rect = NormRect(
+                    r.getDouble("l").toFloat(), r.getDouble("t").toFloat(),
+                    r.getDouble("r").toFloat(), r.getDouble("b").toFloat(),
+                )
+                val sa = o.getJSONArray("strokes")
+                val strokes = (0 until sa.length()).map { j ->
+                    val pa = sa.getJSONArray(j)
+                    (0 until pa.length()).map { k -> pa.getDouble(k).toFloat() }
+                }
+                SignaturePlacement(
+                    o.getString("id"), o.getInt("page"), rect,
+                    o.optInt("color", 0xFF111C18.toInt()), strokes, o.optString("stamp"),
+                )
+            }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    private fun saveSignatures(c: Context, docKey: String, list: List<SignaturePlacement>) {
+        val arr = JSONArray()
+        list.forEach { s ->
+            val sa = JSONArray()
+            s.strokes.forEach { pts ->
+                val pa = JSONArray()
+                pts.forEach { pa.put(it.toDouble()) }
+                sa.put(pa)
+            }
+            arr.put(JSONObject().apply {
+                put("id", s.id); put("page", s.page); put("color", s.color)
+                put("stamp", s.stampText)
+                put("rect", JSONObject().apply {
+                    put("l", s.rect.left.toDouble()); put("t", s.rect.top.toDouble())
+                    put("r", s.rect.right.toDouble()); put("b", s.rect.bottom.toDouble())
+                })
+                put("strokes", sa)
+            })
+        }
+        sigPlacementPrefs(c).edit().putString(sha1(docKey), arr.toString()).apply()
+    }
+
+    fun addSignature(
+        c: Context,
+        docKey: String,
+        page: Int,
+        rect: NormRect,
+        color: Int,
+        strokes: List<List<Float>>,
+        stampText: String = "",
+    ): SignaturePlacement {
+        val entry = SignaturePlacement(java.util.UUID.randomUUID().toString(), page, rect, color, strokes, stampText)
+        saveSignatures(c, docKey, signatures(c, docKey) + entry)
+        return entry
+    }
+
+    fun updateSignatureRect(c: Context, docKey: String, id: String, rect: NormRect): List<SignaturePlacement> {
+        val next = signatures(c, docKey).map { if (it.id == id) it.copy(rect = rect) else it }
+        saveSignatures(c, docKey, next)
+        return next
+    }
+
+    fun removeSignature(c: Context, docKey: String, id: String): List<SignaturePlacement> {
+        val next = signatures(c, docKey).filter { it.id != id }
+        saveSignatures(c, docKey, next)
+        return next
+    }
+
     private fun sha1(s: String) = MessageDigest.getInstance("SHA-1").digest(s.toByteArray())
         .joinToString("") { "%02x".format(it) }
 }

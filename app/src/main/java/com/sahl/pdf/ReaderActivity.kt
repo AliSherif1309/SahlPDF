@@ -9,12 +9,18 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.Editable
 import android.text.InputType
 import android.text.Spannable
+import android.text.SpannableString
 import android.text.TextWatcher
 import android.text.format.Formatter
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -34,6 +40,11 @@ import android.widget.TextView
 import android.widget.Toast
 import io.legere.pdfiumandroid.PdfPasswordException
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
 
 class ReaderActivity : Activity(), PdfView.Listener {
 
@@ -71,6 +82,29 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private var searchGen = 0
     private var searchHits: List<SearchHit> = emptyList()
     private var searchIdx = -1
+
+    private var pendingSignature: Library.SavedSignature? = null
+    private var pendingStampText: String? = null
+    private var pendingStampColor: Int = 0xFF0E6B4E.toInt()
+    private var pendingProtectPassword: String? = null
+
+    private lateinit var reflowOverlay: LinearLayout
+    private lateinit var reflowText: TextView
+    private lateinit var reflowPageLabel: TextView
+    private var reflowOpen = false
+    private var reflowTextSp = 17f
+
+    private lateinit var ttsBar: LinearLayout
+    private lateinit var ttsPlayBtn: TextView
+    private lateinit var ttsSpeedBtn: TextView
+    private lateinit var ttsStatus: TextView
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsPlaying = false
+    private var ttsSpeed = 1.0f
+    private var ttsChunks: List<String> = emptyList()
+    private var ttsChunkIdx = 0
+    private var ttsPage = 0
 
     private val prefs by lazy { getSharedPreferences(SettingsActivity.PREFS, MODE_PRIVATE) }
     private val hidePill = Runnable { pagePill.animate().alpha(0f).setDuration(250).start() }
@@ -111,14 +145,32 @@ class ReaderActivity : Activity(), PdfView.Listener {
         pdfView.fitMode = fits[prefs.getInt(SettingsActivity.FIT_MODE, 0).coerceIn(0, fits.lastIndex)]
         pdfView.twoPage = prefs.getBoolean(SettingsActivity.TWO_PAGE, false)
         pdfView.cropMargins = prefs.getBoolean(SettingsActivity.CROP_MARGINS, false)
-        val night = prefs.getBoolean(SettingsActivity.NIGHT, false)
-        pdfView.night = night
-        pdfView.paperBg = if (night) Color.rgb(12, 14, 13) else getColor(R.color.reader_bg)
+        val nightLegacy = prefs.getBoolean(SettingsActivity.NIGHT, false)
+        val themeIdx = prefs.getInt(SettingsActivity.READING_THEME, if (nightLegacy) 1 else 0).coerceIn(0, 3)
+        applyReadingTheme(PdfView.ReadingTheme.entries[themeIdx], save = false)
+        reflowTextSp = prefs.getFloat(SettingsActivity.REFLOW_TEXT_SP, 17f).coerceIn(13f, 28f)
         if (prefs.getBoolean(SettingsActivity.KEEP_SCREEN, true)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+
+    private fun applyReadingTheme(theme: PdfView.ReadingTheme, save: Boolean = true) {
+        pdfView.readingTheme = theme
+        pdfView.paperBg = when (theme) {
+            PdfView.ReadingTheme.LIGHT -> getColor(R.color.reader_bg)
+            PdfView.ReadingTheme.NIGHT -> Color.rgb(12, 14, 13)
+            PdfView.ReadingTheme.SEPIA -> Color.rgb(228, 214, 185)
+            PdfView.ReadingTheme.EMERALD -> Color.rgb(206, 224, 214)
+        }
+        if (save) {
+            prefs.edit()
+                .putInt(SettingsActivity.READING_THEME, theme.ordinal)
+                .putBoolean(SettingsActivity.NIGHT, theme == PdfView.ReadingTheme.NIGHT)
+                .apply()
+        }
+        if (::reflowOverlay.isInitialized && reflowOpen) styleReflowTheme()
     }
 
     private fun documentUri(i: Intent): Uri? = when (i.action) {
@@ -219,9 +271,11 @@ class ReaderActivity : Activity(), PdfView.Listener {
         searchCount = TextView(this).apply {
             setTextColor(Color.parseColor("#D8E0DC"))
             textSize = 13f
-            setPadding(dp(8), 0, dp(4), 0)
+            setPadding(dp(8), dp(6), dp(6), dp(6))
+            setOnClickListener { showSearchResultsSheet() }
         }
         searchBar.addView(searchCount)
+        searchBar.addView(smallTextBtn("☰") { showSearchResultsSheet() })
         searchBar.addView(smallTextBtn("▲") { stepSearch(-1) })
         searchBar.addView(smallTextBtn("▼") { stepSearch(1) })
         searchBar.addView(icon(R.drawable.ic_close, android.R.string.cancel) { closeSearch() })
@@ -376,6 +430,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
             bottomMargin = dp(72)
         })
 
+        ttsBar = buildTtsBar()
+        root.addView(ttsBar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = dp(86)
+        })
+
+        reflowOverlay = buildReflowOverlay()
+        root.addView(reflowOverlay, FrameLayout.LayoutParams(-1, -1))
+
         progress = ProgressBar(this)
         root.addView(progress, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
 
@@ -389,6 +451,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }
             topContainer.setPadding(left, top, right, 0)
             bottomBar.setPadding(dp(16) + left, dp(6), dp(8) + right, dp(6) + bottom)
+            reflowOverlay.setPadding(left, top, right, bottom)
             insets
         }
         setContentView(root)
@@ -539,6 +602,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         pdfView.setAnnotations(Library.annotations(this, key))
         pdfView.setInks(Library.inks(this, key))
         pdfView.setShapes(Library.shapes(this, key))
+        pdfView.setSignatures(Library.signatures(this, key))
         reloadEmbeddedAnnotations()
         updateLabel(start)
         Library.upsert(this, Book(key, uri.toString(), name, size, d.pageCount, start, System.currentTimeMillis()))
@@ -558,6 +622,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val pwd = docPassword
         Thread {
             val loaded = try { EmbeddedAnnotations.load(this, targetUri, pwd) } catch (_: Throwable) { emptyList() }
+            val fields = try { EmbeddedAnnotations.loadFormFields(this, targetUri, pwd) } catch (_: Throwable) { emptyList() }
             val textSubtypes = setOf("Highlight", "Underline", "StrikeOut", "Squiggly")
             val needSnippet = loaded.withIndex().filter { (_, ea) -> ea.contents.isBlank() && ea.subtype in textSubtypes }.take(250)
             val d = doc
@@ -574,6 +639,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     if (!isFinishing && uri == targetUri) {
                         embeddedAnnotations = enriched
                         pdfView.setEmbeddedAnnotations(enriched)
+                        pdfView.setFormFields(fields)
                     }
                 }
             } else {
@@ -581,6 +647,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     if (isFinishing || uri != targetUri) return@runOnUiThread
                     embeddedAnnotations = loaded
                     pdfView.setEmbeddedAnnotations(loaded)
+                    pdfView.setFormFields(fields)
                 }
             }
         }.start()
@@ -691,10 +758,20 @@ class ReaderActivity : Activity(), PdfView.Listener {
     }
 
     private fun toggleNight() {
-        val on = !pdfView.night
-        pdfView.night = on
-        pdfView.paperBg = if (on) Color.rgb(12, 14, 13) else getColor(R.color.reader_bg)
-        prefs.edit().putBoolean(SettingsActivity.NIGHT, on).apply()
+        val labels = arrayOf(
+            getString(R.string.theme_light),
+            getString(R.string.theme_night),
+            getString(R.string.theme_sepia),
+            getString(R.string.theme_emerald),
+        )
+        val cur = pdfView.readingTheme.ordinal
+        AlertDialog.Builder(this)
+            .setTitle(R.string.reading_theme)
+            .setSingleChoiceItems(labels, cur) { dlg, which ->
+                applyReadingTheme(PdfView.ReadingTheme.entries[which])
+                dlg.dismiss()
+            }
+            .show()
     }
 
     private fun showContents() {
@@ -811,12 +888,19 @@ class ReaderActivity : Activity(), PdfView.Listener {
             pdfView.cropMargins = next
         }
         addRow(R.string.doc_info) { showInfo() }
+        addRow(R.string.reading_theme) { toggleNight() }
+        addRow(R.string.reflow_mode) { openReflowMode() }
+        addRow(R.string.read_aloud) { startReadAloud() }
+        addRow(R.string.signature_pad) { showSignaturePicker() }
         addRow(R.string.save_annotated) { startExportAnnotated() }
         addRow(R.string.organize_pages) {
             startActivity(Intent(this, OrganizePagesActivity::class.java)
                 .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .putExtra(OrganizePagesActivity.EXTRA_NAME, name))
+                .putExtra(OrganizePagesActivity.EXTRA_NAME, name)
+                .putExtra(OrganizePagesActivity.EXTRA_PASSWORD, docPassword))
         }
+        addRow(R.string.protect_pdf) { startProtectPdf() }
+        addRow(R.string.unlock_pdf) { startUnlockPdf() }
         if (uri.scheme == "content") {
             addRow(R.string.share) {
                 startSafely(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/pdf")
@@ -837,14 +921,25 @@ class ReaderActivity : Activity(), PdfView.Listener {
     }
 
     private fun startExportAnnotated() {
-        val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
-        val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("application/pdf")
-            .putExtra(Intent.EXTRA_TITLE, "$base-annotated.pdf")
-        try { startActivityForResult(i, 44) } catch (_: Exception) {
-            Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
-        }
+        val opts = arrayOf(
+            getString(R.string.save_annotated_embedded),
+            getString(R.string.save_annotated_flattened),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.save_annotated)
+            .setItems(opts) { _, which ->
+                val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
+                val suffix = if (which == 0) "-annotated-editable.pdf" else "-annotated.pdf"
+                val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/pdf")
+                    .putExtra(Intent.EXTRA_TITLE, "$base$suffix")
+                try { startActivityForResult(i, if (which == 0) 46 else 44) } catch (_: Exception) {
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     @Deprecated("Deprecated in Java")
@@ -875,16 +970,62 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }.start()
             return
         }
+        if (requestCode == 46) {
+            val anns = Library.annotations(this, key)
+            val inks = Library.inks(this, key)
+            val shapes = Library.shapes(this, key)
+            val sigs = Library.signatures(this, key)
+            progress.visibility = View.VISIBLE
+            Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
+            Thread {
+                val ok = try {
+                    contentResolver.openOutputStream(outUri)?.use { os ->
+                        EmbeddedAnnotations.saveAnnotations(this, uri, docPassword, anns, inks, shapes, sigs, os)
+                    } ?: false
+                } catch (_: Throwable) { false }
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    progress.visibility = View.GONE
+                    Toast.makeText(this, if (ok) R.string.saved_pdf else R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+            return
+        }
+        if (requestCode == 47 || requestCode == 48) {
+            val pwd = pendingProtectPassword
+            pendingProtectPassword = null
+            progress.visibility = View.VISIBLE
+            Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
+            Thread {
+                val ok = try {
+                    contentResolver.openOutputStream(outUri)?.use { os ->
+                        if (requestCode == 47 && pwd != null) {
+                            PdfTools.encryptPdf(this, uri, docPassword, pwd, os)
+                        } else {
+                            PdfTools.decryptPdf(this, uri, docPassword, os)
+                        }
+                    } ?: error("Cannot write")
+                    true
+                } catch (_: Throwable) { false }
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    progress.visibility = View.GONE
+                    Toast.makeText(this, if (ok) R.string.saved_pdf else R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+            return
+        }
         if (requestCode != 44) return
         val d = doc ?: return
         val anns = Library.annotations(this, key)
         val inks = Library.inks(this, key)
         val shapes = Library.shapes(this, key)
+        val sigs = Library.signatures(this, key)
         Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
         progress.visibility = View.VISIBLE
         renderer.call({
             contentResolver.openOutputStream(outUri)?.use { os ->
-                PdfExporter.export(d, anns, inks, shapes, os)
+                PdfExporter.export(d, anns, inks, shapes, os, sigs)
             } ?: error("Cannot write")
         }) { r ->
             progress.visibility = View.GONE
@@ -1596,6 +1737,13 @@ class ReaderActivity : Activity(), PdfView.Listener {
         toolsRow.addView(toolBtn(PdfView.ToolMode.ARROW, R.string.shape_arrow), lp())
         toolsRow.addView(toolBtn(PdfView.ToolMode.TEXT, R.string.free_text), lp())
         toolsRow.addView(toolBtn(PdfView.ToolMode.STICKY, R.string.sticky_note), lp())
+        toolsRow.addView(TextView(this).apply {
+            text = getString(R.string.sign_tool)
+            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE)
+            background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(14).toFloat())
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setOnClickListener { showSignaturePicker() }
+        }, lp())
         toolsRow.addView(toolBtn(PdfView.ToolMode.ERASER, R.string.eraser), lp())
 
         toolsRow.addView(TextView(this).apply {
@@ -1708,6 +1856,691 @@ class ReaderActivity : Activity(), PdfView.Listener {
         pdfView.setShapes(Library.moveShape(this, key, id, x1, y1, x2, y2))
     }
 
+    // ---- Search Results Preview Sheet --------------------------------------------------
+
+    private fun showSearchResultsSheet() {
+        if (searchHits.isEmpty()) return
+        val pal = Palette(this)
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        hdr.addView(TextView(this).apply {
+            text = getString(R.string.search_results, searchHits.size)
+            textSize = 17f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        hdr.addView(TextView(this).apply {
+            text = "✕"; textSize = 16f; setTextColor(pal.sub); setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(hdr)
+
+        val listView = android.widget.ListView(this).apply {
+            divider = null
+            adapter = object : android.widget.BaseAdapter() {
+                override fun getCount() = searchHits.size
+                override fun getItem(pos: Int) = searchHits[pos]
+                override fun getItemId(pos: Int) = pos.toLong()
+                override fun getView(pos: Int, cv: View?, parent: android.view.ViewGroup): View {
+                    val row = (cv as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        addView(TextView(context).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD })
+                        addView(TextView(context).apply { textSize = 14f; maxLines = 2; setPadding(0, dp(3), 0, 0) })
+                    }
+                    val hit = searchHits[pos]
+                    val active = pos == searchIdx
+                    row.background = Ui.rounded(pal.card, dp(12).toFloat(), if (active) dp(2) else dp(1), if (active) pal.gold else pal.divider)
+                    (row.getChildAt(0) as TextView).apply {
+                        setTextColor(pal.gold)
+                        text = getString(R.string.page_of, hit.page + 1, pdfView.pageCount)
+                    }
+                    (row.getChildAt(1) as TextView).apply {
+                        setTextColor(pal.text)
+                        val snip = hit.snippet
+                        if (snip.isNotEmpty() && hit.matchEnd > hit.matchStart && hit.matchEnd <= snip.length) {
+                            val sp = SpannableString(snip)
+                            sp.setSpan(BackgroundColorSpan(0x66F5C84C), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sp.setSpan(ForegroundColorSpan(pal.text), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sp.setSpan(StyleSpan(Typeface.BOLD), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            text = sp
+                        } else {
+                            text = snip.ifBlank { getString(R.string.page_of, hit.page + 1, pdfView.pageCount) }
+                        }
+                    }
+                    return row
+                }
+            }
+            setOnItemClickListener { _, _, pos, _ ->
+                searchIdx = pos
+                searchCount.text = getString(R.string.search_count, searchIdx + 1, searchHits.size)
+                pdfView.setSearchResults(searchHits, searchIdx)
+                dlg.dismiss()
+            }
+        }
+        sheet.addView(listView, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.52f).toInt()))
+        dlg.setContentView(sheet)
+        dlg.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setGravity(Gravity.BOTTOM)
+            setLayout(-1, -2)
+        }
+        dlg.show()
+    }
+
+    // ---- Digital Signature Pad & Stamps ------------------------------------------------
+
+    private fun showSignaturePicker() {
+        val pal = Palette(this)
+        val saved = Library.savedSignatures(this)
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        card.addView(TextView(this).apply {
+            text = getString(R.string.signature_pad)
+            textSize = 18f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        fun itemRow(label: String, bg: Int = pal.card, fg: Int = pal.text, onClick: () -> Unit, onLong: (() -> Unit)? = null) = TextView(this).apply {
+            text = label; textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
+            setOnClickListener { dlg.dismiss(); onClick() }
+            if (onLong != null) setOnLongClickListener { onLong(); true }
+        }
+
+        val lp = { LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) } }
+        card.addView(itemRow("+ " + getString(R.string.draw_signature), pal.accent, Color.WHITE, onClick = {
+            showSignaturePad()
+        }), lp())
+
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val stampsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        stampsRow.addView(itemRow(getString(R.string.stamp_date) + " ($today)", pal.card, pal.text, onClick = {
+            pendingSignature = null
+            pendingStampText = today
+            pendingStampColor = 0xFF111C18.toInt()
+            pdfView.toolMode = PdfView.ToolMode.SIGNATURE
+            Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
+        }), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        stampsRow.addView(itemRow(getString(R.string.stamp_approved), pal.card, pal.accent, onClick = {
+            pendingSignature = null
+            pendingStampText = getString(R.string.stamp_approved)
+            pendingStampColor = 0xFF0E6B4E.toInt()
+            pdfView.toolMode = PdfView.ToolMode.SIGNATURE
+            Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
+        }), LinearLayout.LayoutParams(0, -2, 1f))
+        card.addView(stampsRow, lp())
+
+        if (saved.isNotEmpty()) {
+            card.addView(TextView(this).apply {
+                text = getString(R.string.saved_signatures)
+                textSize = 12.5f; setTextColor(pal.sub); setPadding(dp(2), dp(4), 0, dp(6))
+            })
+            for (sig in saved) {
+                card.addView(itemRow(sig.name, pal.card, pal.text, onClick = {
+                    pendingSignature = sig
+                    pendingStampText = null
+                    pdfView.toolMode = PdfView.ToolMode.SIGNATURE
+                    Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
+                }, onLong = {
+                    Library.removeSavedSignature(this, sig.id)
+                    dlg.dismiss()
+                    showSignaturePicker()
+                }), lp())
+            }
+        }
+        dlg.setContentView(card)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), -2)
+        dlg.show()
+    }
+
+    private fun showSignaturePad() {
+        val pal = Palette(this)
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+
+        val inkColors = intArrayOf(0xFF111C18.toInt(), 0xFF1565C0.toInt(), 0xFF0E6B4E.toInt())
+        var activeInk = inkColors[0]
+        val rawStrokes = ArrayList<MutableList<Float>>()
+        var curStroke: MutableList<Float>? = null
+
+        val padView = object : View(this) {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+                strokeWidth = dp(4).toFloat()
+            }
+            private val p = android.graphics.Path()
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                canvas.drawColor(Color.WHITE)
+                paint.color = activeInk
+                for (st in rawStrokes) {
+                    if (st.size < 2) continue
+                    p.reset()
+                    for (k in 0 until st.size - 1 step 2) {
+                        if (k == 0) p.moveTo(st[k], st[k + 1]) else p.lineTo(st[k], st[k + 1])
+                    }
+                    if (st.size == 2) canvas.drawPoint(st[0], st[1], paint) else canvas.drawPath(p, paint)
+                }
+            }
+            @android.annotation.SuppressLint("ClickableViewAccessibility")
+            override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        val st = ArrayList<Float>().apply { add(ev.x); add(ev.y) }
+                        rawStrokes += st
+                        curStroke = st
+                        invalidate()
+                        return true
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        curStroke?.apply { add(ev.x); add(ev.y) }
+                        invalidate()
+                        return true
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                        curStroke = null
+                        return true
+                    }
+                }
+                return super.onTouchEvent(ev)
+            }
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        card.addView(TextView(this).apply {
+            text = getString(R.string.draw_signature)
+            textSize = 17f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val colorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val dots = ArrayList<View>()
+        fun refreshDots() {
+            for (i in dots.indices) {
+                val sel = inkColors[i] == activeInk
+                dots[i].background = Ui.rounded(inkColors[i], dp(13).toFloat(), if (sel) dp(2) else dp(1), if (sel) pal.gold else pal.divider)
+            }
+            padView.invalidate()
+        }
+        for (c in inkColors) {
+            val d = View(this).apply { setOnClickListener { activeInk = c; refreshDots() } }
+            dots += d
+            colorRow.addView(d, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(10) })
+        }
+        refreshDots()
+        card.addView(colorRow)
+
+        val padWrap = FrameLayout(this).apply {
+            background = Ui.rounded(Color.WHITE, dp(14).toFloat(), dp(1), pal.divider)
+            clipToOutline = true
+            addView(padView, FrameLayout.LayoutParams(-1, dp(180)))
+        }
+        card.addView(padWrap, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        fun pBtn(labelRes: Int, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
+            text = getString(labelRes); setTextColor(fg); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            Ui.focusable(this, bg, dp(12).toFloat(), pal.gold)
+            setOnClickListener { click() }
+        }
+        btns.addView(pBtn(R.string.clear, pal.card, pal.text) { rawStrokes.clear(); padView.invalidate() },
+            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        btns.addView(pBtn(R.string.save_and_place, pal.accent, Color.WHITE) {
+            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            for (st in rawStrokes) {
+                for (k in 0 until st.size - 1 step 2) {
+                    minX = min(minX, st[k]); maxX = max(maxX, st[k])
+                    minY = min(minY, st[k + 1]); maxY = max(maxY, st[k + 1])
+                }
+            }
+            if (maxX <= minX || maxY <= minY) { dlg.dismiss(); return@pBtn }
+            val bw = max(1f, maxX - minX)
+            val bh = max(1f, maxY - minY)
+            val normStrokes = rawStrokes.map { st ->
+                val out = ArrayList<Float>(st.size)
+                for (k in 0 until st.size - 1 step 2) {
+                    out += ((st[k] - minX) / bw).coerceIn(0f, 1f)
+                    out += ((st[k + 1] - minY) / bh).coerceIn(0f, 1f)
+                }
+                out
+            }
+            val label = getString(R.string.sign_tool) + " #" + (Library.savedSignatures(this).size + 1)
+            val savedSig = Library.addSavedSignature(this, label, activeInk, normStrokes)
+            pendingSignature = savedSig
+            pendingStampText = null
+            pdfView.toolMode = PdfView.ToolMode.SIGNATURE
+            dlg.dismiss()
+            Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
+        })
+        card.addView(btns)
+
+        dlg.setContentView(card)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), -2)
+        dlg.show()
+    }
+
+    override fun onSignaturePlaceTap(page: Int, nx: Float, ny: Float) {
+        val w = 0.24f
+        val h = if (pendingStampText != null) 0.055f else 0.09f
+        val left = (nx - w / 2f).coerceIn(0f, 1f - w)
+        val top = (ny - h / 2f).coerceIn(0f, 1f - h)
+        val rect = NormRect(left, top, left + w, top + h)
+        val sig = pendingSignature
+        val stamp = pendingStampText
+        if (sig != null) {
+            Library.addSignature(this, key, page, rect, sig.color, sig.strokes)
+        } else if (stamp != null) {
+            Library.addSignature(this, key, page, rect, pendingStampColor, emptyList(), stamp)
+        }
+        pdfView.setSignatures(Library.signatures(this, key))
+        pdfView.toolMode = PdfView.ToolMode.NONE
+        pendingSignature = null
+        pendingStampText = null
+    }
+
+    override fun onSignatureTap(sig: Library.SignaturePlacement) {
+        val pal = Palette(this)
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.rounded(pal.bg, dp(20).toFloat(), dp(1), pal.divider)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        card.addView(TextView(this).apply {
+            text = getString(R.string.resize_signature)
+            textSize = 16.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
+            setPadding(0, 0, 0, dp(12))
+        })
+        fun scaleSig(factor: Float) {
+            val cur = Library.signatures(this, key).firstOrNull { it.id == sig.id } ?: return
+            val cx = (cur.rect.left + cur.rect.right) / 2f
+            val cy = (cur.rect.top + cur.rect.bottom) / 2f
+            val nw = (cur.rect.width * factor).coerceIn(0.08f, 0.7f)
+            val nh = (cur.rect.height * factor).coerceIn(0.03f, 0.4f)
+            val l = (cx - nw / 2f).coerceIn(0f, 1f - nw)
+            val t = (cy - nh / 2f).coerceIn(0f, 1f - nh)
+            pdfView.setSignatures(Library.updateSignatureRect(this, key, sig.id, NormRect(l, t, l + nw, t + nh)))
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        fun sBtn(label: String, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
+            text = label; setTextColor(fg); textSize = 14f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            Ui.focusable(this, bg, dp(12).toFloat(), pal.gold)
+            setOnClickListener { click() }
+        }
+        row.addView(sBtn("−", pal.card, pal.text) { scaleSig(0.85f) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        row.addView(sBtn("+", pal.card, pal.text) { scaleSig(1.18f) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        row.addView(sBtn(getString(R.string.delete), Color.parseColor("#B83B3B"), Color.WHITE) {
+            pdfView.setSignatures(Library.removeSignature(this, key, sig.id))
+            dlg.dismiss()
+        }, LinearLayout.LayoutParams(0, -2, 1.3f))
+        card.addView(row)
+        dlg.setContentView(card)
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.85f).toInt(), -2)
+        dlg.show()
+    }
+
+    override fun onSignatureMoved(id: String, rect: NormRect) {
+        pdfView.setSignatures(Library.updateSignatureRect(this, key, id, rect))
+    }
+
+    // ---- AcroForm Filling --------------------------------------------------------------
+
+    override fun onFormFieldTap(field: FormField) {
+        if (field.kind == "checkbox") {
+            applyEmbeddedEdit { os ->
+                EmbeddedAnnotations.fillFormField(this, uri, docPassword, field.fieldName, null, !field.checked, os)
+            }
+            return
+        }
+        val pal = Palette(this)
+        val input = EditText(this).apply {
+            setText(field.value)
+            setTextColor(pal.text)
+            setHintTextColor(pal.sub)
+            setSelection(text.length)
+        }
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.fill_field) + " · " + field.fieldName)
+            .setView(box)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val v = input.text.toString()
+                applyEmbeddedEdit { os ->
+                    EmbeddedAnnotations.fillFormField(this, uri, docPassword, field.fieldName, v, null, os)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    // ---- Text Reflow Mode --------------------------------------------------------------
+
+    private fun buildReflowOverlay(): LinearLayout {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            isClickable = true
+        }
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(getColor(R.color.reader_bar))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        hdr.addView(icon(R.drawable.ic_back, R.string.app_name) { closeReflowMode() })
+        reflowPageLabel = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+        hdr.addView(reflowPageLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        hdr.addView(smallTextBtn("A−") {
+            reflowTextSp = (reflowTextSp - 2f).coerceAtLeast(13f)
+            reflowText.setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
+            prefs.edit().putFloat(SettingsActivity.REFLOW_TEXT_SP, reflowTextSp).apply()
+        })
+        hdr.addView(smallTextBtn("A+") {
+            reflowTextSp = (reflowTextSp + 2f).coerceAtMost(28f)
+            reflowText.setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
+            prefs.edit().putFloat(SettingsActivity.REFLOW_TEXT_SP, reflowTextSp).apply()
+        })
+        hdr.addView(smallTextBtn("🔊") { startReadAloud() })
+        wrap.addView(hdr, LinearLayout.LayoutParams(-1, -2))
+
+        reflowText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
+            setLineSpacing(dp(6).toFloat(), 1.15f)
+            setTextIsSelectable(true)
+            setPadding(dp(20), dp(18), dp(20), dp(24))
+        }
+        wrap.addView(android.widget.ScrollView(this).apply { addView(reflowText) }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val foot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(getColor(R.color.reader_bar))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        foot.addView(smallTextBtn("‹") {
+            val prev = (pdfView.page - 1).coerceAtLeast(0)
+            pdfView.goTo(prev)
+            loadReflowPage(prev)
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        foot.addView(smallTextBtn("›") {
+            val next = (pdfView.page + 1).coerceAtMost((pdfView.pageCount - 1).coerceAtLeast(0))
+            pdfView.goTo(next)
+            loadReflowPage(next)
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        wrap.addView(foot, LinearLayout.LayoutParams(-1, -2))
+        return wrap
+    }
+
+    private fun styleReflowTheme() {
+        val (bg, fg) = when (pdfView.readingTheme) {
+            PdfView.ReadingTheme.NIGHT -> Color.rgb(16, 20, 18) to Color.rgb(230, 235, 232)
+            PdfView.ReadingTheme.SEPIA -> Color.rgb(245, 236, 215) to Color.rgb(62, 46, 28)
+            PdfView.ReadingTheme.EMERALD -> Color.rgb(224, 240, 232) to Color.rgb(17, 36, 28)
+            PdfView.ReadingTheme.LIGHT -> Color.parseColor("#F7F5EE") to Color.parseColor("#111C18")
+        }
+        reflowOverlay.setBackgroundColor(bg)
+        reflowText.setTextColor(fg)
+    }
+
+    private fun openReflowMode() {
+        reflowOpen = true
+        styleReflowTheme()
+        reflowOverlay.visibility = View.VISIBLE
+        loadReflowPage(pdfView.page)
+    }
+
+    private fun closeReflowMode() {
+        reflowOpen = false
+        reflowOverlay.visibility = View.GONE
+    }
+
+    private fun loadReflowPage(pageIdx: Int) {
+        val d = doc ?: return
+        reflowPageLabel.text = getString(R.string.page_of, pageIdx + 1, d.pageCount)
+        reflowText.text = getString(R.string.loading)
+        renderer.call({ d.pageText(pageIdx) }) { r ->
+            if (!reflowOpen || isFinishing) return@call
+            val txt = r.getOrDefault("").trim()
+            if (txt.isEmpty()) {
+                reflowText.text = getString(R.string.tts_empty_page)
+                reflowText.textDirection = View.TEXT_DIRECTION_LOCALE
+            } else {
+                val hasArabic = txt.any { it in '\u0600'..'\u06FF' }
+                reflowText.textDirection = if (hasArabic) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                reflowText.text = txt
+            }
+        }
+    }
+
+    // ---- Offline Read-Aloud (TextToSpeech) ---------------------------------------------
+
+    private fun buildTtsBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.rounded(Color.parseColor("#EB0B110F"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
+            setPadding(dp(12), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+        }
+        ttsStatus = TextView(this).apply {
+            setTextColor(Color.parseColor("#F5C84C")); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(8), 0)
+        }
+        bar.addView(ttsStatus)
+        bar.addView(smallTextBtn("‹") {
+            if (ttsPage > 0) speakPage(ttsPage - 1)
+        })
+        ttsPlayBtn = smallTextBtn("⏸") {
+            if (ttsPlaying) {
+                ttsPlaying = false
+                tts?.stop()
+                ttsPlayBtn.text = "▶"
+            } else {
+                ttsPlaying = true
+                ttsPlayBtn.text = "⏸"
+                speakNextChunk()
+            }
+        }
+        bar.addView(ttsPlayBtn)
+        bar.addView(smallTextBtn("›") {
+            val n = pdfView.pageCount
+            if (ttsPage + 1 < n) speakPage(ttsPage + 1)
+        })
+        ttsSpeedBtn = TextView(this).apply {
+            text = "1.0×"
+            setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener {
+                val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                val curIdx = speeds.indexOfFirst { kotlin.math.abs(it - ttsSpeed) < 0.05f }.let { if (it < 0) 1 else it }
+                ttsSpeed = speeds[(curIdx + 1) % speeds.size]
+                text = "${ttsSpeed}×"
+                tts?.setSpeechRate(ttsSpeed)
+                if (ttsPlaying) {
+                    tts?.stop()
+                    speakNextChunk()
+                }
+            }
+        }
+        bar.addView(ttsSpeedBtn)
+        bar.addView(icon(R.drawable.ic_close, android.R.string.cancel) { stopReadAloud() })
+        return bar
+    }
+
+    private fun startReadAloud() {
+        val pageIdx = pdfView.page
+        ttsBar.visibility = View.VISIBLE
+        if (tts == null) {
+            ttsStatus.text = "…"
+            tts = TextToSpeech(this) { status ->
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    if (status == TextToSpeech.SUCCESS) {
+                        ttsReady = true
+                        tts?.setSpeechRate(ttsSpeed)
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {}
+                            override fun onError(utteranceId: String?) {}
+                            override fun onDone(utteranceId: String?) {
+                                runOnUiThread {
+                                    if (!ttsPlaying || isFinishing) return@runOnUiThread
+                                    ttsChunkIdx++
+                                    if (ttsChunkIdx < ttsChunks.size) {
+                                        speakNextChunk()
+                                    } else if (ttsPage + 1 < pdfView.pageCount) {
+                                        speakPage(ttsPage + 1)
+                                    } else {
+                                        stopReadAloud()
+                                    }
+                                }
+                            }
+                        })
+                        speakPage(pageIdx)
+                    } else {
+                        Toast.makeText(this, R.string.tts_unavailable, Toast.LENGTH_SHORT).show()
+                        stopReadAloud()
+                    }
+                }
+            }
+        } else if (ttsReady) {
+            speakPage(pageIdx)
+        }
+    }
+
+    private fun speakPage(pageIdx: Int) {
+        val d = doc ?: return
+        ttsPage = pageIdx.coerceIn(0, d.pageCount - 1)
+        pdfView.goTo(ttsPage)
+        if (reflowOpen) loadReflowPage(ttsPage)
+        ttsStatus.text = getString(R.string.page_short, ttsPage + 1, d.pageCount)
+        renderer.call({ d.pageText(ttsPage) }) { r ->
+            if (isFinishing || !ttsReady) return@call
+            val txt = r.getOrDefault("").trim()
+            if (txt.isEmpty()) {
+                Toast.makeText(this, R.string.tts_empty_page, Toast.LENGTH_SHORT).show()
+                ttsPlaying = false
+                ttsPlayBtn.text = "▶"
+                return@call
+            }
+            val hasArabic = txt.any { it in '\u0600'..'\u06FF' }
+            tts?.language = if (hasArabic) Locale("ar") else Locale.US
+            ttsChunks = txt.split(Regex("(?<=[.!?؟\\n])\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
+            if (ttsChunks.isEmpty()) ttsChunks = listOf(txt)
+            ttsChunkIdx = 0
+            ttsPlaying = true
+            ttsPlayBtn.text = "⏸"
+            speakNextChunk()
+        }
+    }
+
+    private fun speakNextChunk() {
+        if (!ttsReady || !ttsPlaying || ttsChunkIdx !in ttsChunks.indices) return
+        val chunk = ttsChunks[ttsChunkIdx].take(3800)
+        tts?.speak(chunk, TextToSpeech.QUEUE_FLUSH, null, "sahl_tts_${ttsPage}_$ttsChunkIdx")
+    }
+
+    private fun stopReadAloud() {
+        ttsPlaying = false
+        tts?.stop()
+        if (::ttsBar.isInitialized) ttsBar.visibility = View.GONE
+    }
+
+    // ---- Password Protect & Unlock -----------------------------------------------------
+
+    private fun startProtectPdf() {
+        val pal = Palette(this)
+        val p1 = EditText(this).apply {
+            hint = getString(R.string.new_password_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(pal.text); setHintTextColor(pal.sub)
+        }
+        val p2 = EditText(this).apply {
+            hint = getString(R.string.confirm_password_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(pal.text); setHintTextColor(pal.sub)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(p1)
+            addView(p2)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.protect_pdf)
+            .setView(box)
+            .setPositiveButton(R.string.save_copy) { _, _ ->
+                val a = p1.text.toString()
+                val b = p2.text.toString()
+                if (a.isEmpty()) {
+                    Toast.makeText(this, R.string.password_empty, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (a != b) {
+                    Toast.makeText(this, R.string.passwords_mismatch, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                pendingProtectPassword = a
+                val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
+                val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/pdf")
+                    .putExtra(Intent.EXTRA_TITLE, "$base-protected.pdf")
+                try { startActivityForResult(i, 47) } catch (_: Exception) {
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun startUnlockPdf() {
+        pendingProtectPassword = null
+        val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/pdf")
+            .putExtra(Intent.EXTRA_TITLE, "$base-unlocked.pdf")
+        try { startActivityForResult(i, 48) } catch (_: Exception) {
+            Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // ---- keys (TV remote, keyboards) -----------------------------------------------------
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -1738,6 +2571,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
     }
 
     override fun onBackPressed() {
+        if (reflowOpen) { closeReflowMode(); return }
         if (::annotateBar.isInitialized && annotateBar.visibility == View.VISIBLE) { toggleAnnotateBar(forceClose = true); return }
         if (searchOpen) { closeSearch(); return }
         if (!barsShown && Ui.isTv(this)) { setBars(true); return }
@@ -1755,6 +2589,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopReadAloud()
+        runCatching { tts?.shutdown() }
+        tts = null
         if (::pdfView.isInitialized) pdfView.release()
         val d = doc
         doc = null

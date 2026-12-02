@@ -19,6 +19,7 @@ object PdfExporter {
         inks: List<Library.InkStroke>,
         shapes: List<Library.ShapeEntry>,
         out: OutputStream,
+        signatures: List<Library.SignaturePlacement> = emptyList(),
     ) {
         val pdf = PdfDocument()
         val draw = AnnotationDraw(2f)
@@ -37,7 +38,7 @@ object PdfExporter {
                     val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, i + 1).create())
                     val dst = RectF(0f, 0f, pw.toFloat(), ph.toFloat())
                     page.canvas.drawBitmap(bmp, null, dst, null)
-                    draw.drawPageOverlays(page.canvas, i, dst, fullCrop, annotations, inks, shapes)
+                    draw.drawPageOverlays(page.canvas, i, dst, fullCrop, annotations, inks, shapes, signatures = signatures)
                     pdf.finishPage(page)
                 } finally {
                     bmp.recycle()

@@ -1,5 +1,6 @@
 package com.sahl.pdf
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -11,20 +12,47 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.media.ExifInterface
+import android.net.Uri
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
+import java.io.ByteArrayOutputStream
+import java.io.FilterOutputStream
+import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin PDF tools for Batch 5:
- * - Organize pages (reorder, rotate, delete, save a copy)
- * - Split / extract page ranges
- * - Merge multiple PDFs
- * - Scan photos/images into a clean PDF with document filters
+ * PDF tools powered by Apache PDFBox-Android (lossless vector organize/split/merge,
+ * true JPEG compression, AES-256 encryption/decryption) and Android Bitmap/PdfDocument
+ * for photo-to-PDF scanning and JPEG page export.
  */
 object PdfTools {
 
+    private val inited = AtomicBoolean(false)
+
+    private fun ensureInit(context: Context) {
+        if (inited.compareAndSet(false, true)) {
+            PDFBoxResourceLoader.init(context.applicationContext)
+        }
+    }
+
     data class PageSpec(val pageIndex: Int, val rotationDeg: Int = 0)
+
+    enum class CompressPreset(val maxSidePx: Int, val jpegQuality: Int) {
+        EMAIL(900, 48),
+        BALANCED(1280, 68),
+        HIGH_QUALITY(1650, 82),
+    }
 
     enum class ScanFilter { ORIGINAL, ENHANCED, BW }
 
@@ -33,6 +61,30 @@ object PdfTools {
         val rotationDeg: Int = 0,
         val filter: ScanFilter = ScanFilter.ENHANCED,
     )
+
+    private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            out.write(b)
+            bytesWritten++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            bytesWritten += len
+        }
+    }
+
+    private fun loadPd(context: Context, uri: Uri, password: String?): PDDocument {
+        ensureInit(context)
+        val ins = context.contentResolver.openInputStream(uri) ?: error("Cannot open stream")
+        return ins.use { stream ->
+            if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
+            else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
+        }
+    }
 
     /**
      * Parses a 1-based page range string such as "1-3, 5, 8-10" into 0-based page indices.
@@ -64,73 +116,77 @@ object PdfTools {
         return out
     }
 
-    /** Exports the selected [pages] (in order, with per-page rotation) from [doc] to [out]. */
-    fun exportOrganized(doc: PdfDoc, pages: List<PageSpec>, out: OutputStream) {
-        val pdf = PdfDocument()
-        try {
-            for ((idx, spec) in pages.withIndex()) {
-                if (spec.pageIndex !in 0 until doc.pageCount) continue
-                val sz = doc.sizes[spec.pageIndex]
-                val baseW = max(1, sz.width.roundToInt())
-                val baseH = max(1, sz.height.roundToInt())
-                val scale = (1440f / max(baseW, baseH)).coerceIn(1f, 2.5f)
-                val bw = max(1, (baseW * scale).roundToInt())
-                val bh = max(1, (baseH * scale).roundToInt())
-                val rawBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-                val bmp = try {
-                    doc.render(spec.pageIndex, rawBmp, 0, 0, bw, bh)
-                    val rot = ((spec.rotationDeg % 360) + 360) % 360
-                    if (rot == 0) rawBmp else rotateBitmap(rawBmp, rot).also { rawBmp.recycle() }
-                } catch (t: Throwable) {
-                    rawBmp.recycle()
-                    throw t
+    /**
+     * Losslessly exports the selected [pages] (in order, with per-page rotation) from [srcUri] to [out]
+     * using PDFBox page import so selectable text, vector paths, links, and outlines are preserved.
+     */
+    fun exportOrganized(
+        context: Context,
+        srcUri: Uri,
+        password: String?,
+        pages: List<PageSpec>,
+        out: OutputStream,
+    ) {
+        loadPd(context, srcUri, password).use { srcDoc ->
+            PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { dstDoc ->
+                for (spec in pages) {
+                    if (spec.pageIndex !in 0 until srcDoc.numberOfPages) continue
+                    val imported = dstDoc.importPage(srcDoc.getPage(spec.pageIndex))
+                    val rot = ((imported.rotation + spec.rotationDeg) % 360 + 360) % 360
+                    imported.rotation = rot
                 }
-                try {
-                    val rot = ((spec.rotationDeg % 360) + 360) % 360
-                    val swap = rot == 90 || rot == 270
-                    val pw = if (swap) baseH else baseW
-                    val ph = if (swap) baseW else baseH
-                    val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, idx + 1).create())
-                    page.canvas.drawBitmap(bmp, null, RectF(0f, 0f, pw.toFloat(), ph.toFloat()), null)
-                    pdf.finishPage(page)
-                } finally {
-                    bmp.recycle()
-                }
+                dstDoc.save(out)
             }
-            pdf.writeTo(out)
-        } finally {
-            pdf.close()
         }
     }
 
-    /** Merges all pages of [docs] in order into a single PDF written to [out]. */
-    fun merge(docs: List<PdfDoc>, out: OutputStream) {
-        val pdf = PdfDocument()
-        var pageNum = 0
-        try {
-            for (doc in docs) {
-                for (i in 0 until doc.pageCount) {
-                    val sz = doc.sizes[i]
-                    val pw = max(1, sz.width.roundToInt())
-                    val ph = max(1, sz.height.roundToInt())
-                    val scale = (1440f / max(pw, ph)).coerceIn(1f, 2.5f)
-                    val bw = max(1, (pw * scale).roundToInt())
-                    val bh = max(1, (ph * scale).roundToInt())
-                    val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-                    try {
-                        doc.render(i, bmp, 0, 0, bw, bh)
-                        pageNum++
-                        val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNum).create())
-                        page.canvas.drawBitmap(bmp, null, RectF(0f, 0f, pw.toFloat(), ph.toFloat()), null)
-                        pdf.finishPage(page)
-                    } finally {
-                        bmp.recycle()
+    /**
+     * Losslessly splits [srcUri] into multiple PDFs (one per chunk in [chunks]) in a single source pass.
+     * Returns the number of chunks written.
+     */
+    fun exportOrganizedChunks(
+        context: Context,
+        srcUri: Uri,
+        password: String?,
+        chunks: List<List<PageSpec>>,
+        openStream: (Int) -> OutputStream?,
+    ): Int {
+        var count = 0
+        loadPd(context, srcUri, password).use { srcDoc ->
+            for ((idx, chunk) in chunks.withIndex()) {
+                val os = openStream(idx) ?: continue
+                os.use { stream ->
+                    PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { dstDoc ->
+                        for (spec in chunk) {
+                            if (spec.pageIndex !in 0 until srcDoc.numberOfPages) continue
+                            val imported = dstDoc.importPage(srcDoc.getPage(spec.pageIndex))
+                            val rot = ((imported.rotation + spec.rotationDeg) % 360 + 360) % 360
+                            imported.rotation = rot
+                        }
+                        dstDoc.save(stream)
                     }
                 }
+                count++
             }
-            pdf.writeTo(out)
+        }
+        return count
+    }
+
+    /** Losslessly merges all pages of [uris] in order into a single PDF written to [out]. */
+    fun merge(context: Context, uris: List<Uri>, out: OutputStream) {
+        ensureInit(context)
+        val streams = ArrayList<InputStream>(uris.size)
+        try {
+            val merger = PDFMergerUtility()
+            for (u in uris) {
+                val ins = context.contentResolver.openInputStream(u) ?: error("Cannot open $u")
+                streams += ins
+                merger.addSource(ins)
+            }
+            merger.destinationStream = out
+            merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
         } finally {
-            pdf.close()
+            for (s in streams) runCatching { s.close() }
         }
     }
 
@@ -229,37 +285,70 @@ object PdfTools {
         return out
     }
 
-    /** Compresses [doc] by downsampling and JPEG-recompressing each page to reduce file size. */
-    fun compressPdf(doc: PdfDoc, maxSidePx: Int, jpegQuality: Int, out: OutputStream) {
-        val pdf = PdfDocument()
-        val baos = java.io.ByteArrayOutputStream()
-        try {
+    /**
+     * Compresses [doc] by downsampling and embedding JPEG bytes directly into a PDFBox [PDDocument]
+     * via [JPEGFactory.createFromByteArray] (no raw bitmap re-decode). Returns total bytes written.
+     */
+    fun compressPdf(context: Context, doc: PdfDoc, preset: CompressPreset, out: OutputStream): Long {
+        ensureInit(context)
+        val counting = CountingOutputStream(out)
+        val baos = ByteArrayOutputStream()
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { pdDoc ->
             for (i in 0 until doc.pageCount) {
                 val sz = doc.sizes[i]
-                val pw = max(1, sz.width.roundToInt())
-                val ph = max(1, sz.height.roundToInt())
-                val scale = (maxSidePx.toFloat() / max(pw, ph)).coerceIn(0.4f, 1.5f)
+                val pw = max(1f, sz.width)
+                val ph = max(1f, sz.height)
+                val scale = (preset.maxSidePx.toFloat() / max(pw, ph)).coerceIn(0.4f, 1.5f)
                 val bw = max(1, (pw * scale).roundToInt())
                 val bh = max(1, (ph * scale).roundToInt())
                 val raw = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-                var compressed: Bitmap? = null
                 try {
                     doc.render(i, raw, 0, 0, bw, bh)
                     baos.reset()
-                    raw.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(25, 95), baos)
-                    val bytes = baos.toByteArray()
-                    compressed = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, i + 1).create())
-                    page.canvas.drawBitmap(compressed ?: raw, null, RectF(0f, 0f, pw.toFloat(), ph.toFloat()), null)
-                    pdf.finishPage(page)
+                    raw.compress(Bitmap.CompressFormat.JPEG, preset.jpegQuality.coerceIn(25, 95), baos)
                 } finally {
                     raw.recycle()
-                    compressed?.recycle()
+                }
+                val pdImg = JPEGFactory.createFromByteArray(pdDoc, baos.toByteArray())
+                val page = PDPage(PDRectangle(pw, ph))
+                pdDoc.addPage(page)
+                PDPageContentStream(pdDoc, page).use { cs ->
+                    cs.drawImage(pdImg, 0f, 0f, pw, ph)
                 }
             }
-            pdf.writeTo(out)
-        } finally {
-            pdf.close()
+            pdDoc.save(counting)
+        }
+        return counting.bytesWritten
+    }
+
+    /** Protects [srcUri] with AES-256 encryption using [newPassword] and writes to [out]. */
+    fun encryptPdf(
+        context: Context,
+        srcUri: Uri,
+        currentPassword: String?,
+        newPassword: String,
+        out: OutputStream,
+    ) {
+        loadPd(context, srcUri, currentPassword).use { pd ->
+            val policy = StandardProtectionPolicy(newPassword, newPassword, AccessPermission()).apply {
+                encryptionKeyLength = 256
+                isPreferAES = true
+            }
+            pd.protect(policy)
+            pd.save(out)
+        }
+    }
+
+    /** Removes password protection from [srcUri] (opened with [currentPassword]) and writes an unlocked copy to [out]. */
+    fun decryptPdf(
+        context: Context,
+        srcUri: Uri,
+        currentPassword: String?,
+        out: OutputStream,
+    ) {
+        loadPd(context, srcUri, currentPassword).use { pd ->
+            pd.isAllSecurityToBeRemoved = true
+            pd.save(out)
         }
     }
 

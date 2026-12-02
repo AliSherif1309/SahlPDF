@@ -16,8 +16,14 @@ import io.legere.pdfiumandroid.PdfiumCore
 /** A table-of-contents entry, flattened with its depth. */
 data class TocItem(val title: String, val page: Int, val depth: Int)
 
-/** One search match on [page] with normalized [0..1] highlight boxes. */
-data class SearchHit(val page: Int, val rects: List<NormRect>)
+/** One search match on [page] with normalized [0..1] highlight boxes and surrounding snippet. */
+data class SearchHit(
+    val page: Int,
+    val rects: List<NormRect>,
+    val snippet: String = "",
+    val matchStart: Int = 0,
+    val matchEnd: Int = 0,
+)
 
 /** A clickable link on a page with normalized [0..1] bounds. */
 data class PageLink(val bounds: NormRect, val destPage: Int?, val uri: String?)
@@ -50,9 +56,11 @@ class PdfDoc private constructor(
         }
     }
 
-    private val scannedWordsCache = object : LinkedHashMap<Int, List<NormRect>>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<NormRect>>) = size > 8
-    }
+    private val scannedWordsCache = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<Int, List<NormRect>>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<NormRect>>) = size > 8
+        }
+    )
 
     private fun page(i: Int): PdfPage = openPages.getOrPut(i) { pdf.openPage(i) }
 
@@ -93,22 +101,26 @@ class PdfDoc private constructor(
             runCatching {
                 val p = page(i)
                 p.openTextPage().use { tp ->
-                    tp.findStart(q, emptySet(), 0)?.use { fr ->
-                        while (!cancel() && fr.findNext()) {
-                            val start = fr.getSchResultIndex()
-                            val count = fr.getSchCount()
-                            val nRects = tp.textPageCountRects(start, count)
-                            val rects = ArrayList<NormRect>(nRects)
-                            for (r in 0 until nRects) {
-                                val pr = tp.textPageGetRect(r) ?: continue
-                                val dr = p.mapRectToDevice(0, 0, 10000, 10000, 0, pr)
-                                val left = minOf(dr.left, dr.right) / 10000f
-                                val top = minOf(dr.top, dr.bottom) / 10000f
-                                val right = maxOf(dr.left, dr.right) / 10000f
-                                val bottom = maxOf(dr.top, dr.bottom) / 10000f
-                                if (right > left && bottom > top) rects += NormRect(left, top, right, bottom)
-                            }
-                            if (rects.isNotEmpty()) hits += SearchHit(i, rects)
+                    val total = tp.textPageCountChars()
+                    if (total <= 0) return@runCatching
+                    val fullText = tp.textPageGetText(0, total).orEmpty()
+                    val matches = ArabicSearch.findMatches(fullText, q)
+                    for (m in matches) {
+                        if (cancel()) break
+                        val count = (m.origEndExclusive - m.origStart).coerceAtLeast(1)
+                        val nRects = tp.textPageCountRects(m.origStart, count)
+                        val rects = ArrayList<NormRect>(nRects)
+                        for (r in 0 until nRects) {
+                            val pr = tp.textPageGetRect(r) ?: continue
+                            val dr = p.mapRectToDevice(0, 0, 10000, 10000, 0, pr)
+                            val left = minOf(dr.left, dr.right) / 10000f
+                            val top = minOf(dr.top, dr.bottom) / 10000f
+                            val right = maxOf(dr.left, dr.right) / 10000f
+                            val bottom = maxOf(dr.top, dr.bottom) / 10000f
+                            if (right > left && bottom > top) rects += NormRect(left, top, right, bottom)
+                        }
+                        if (rects.isNotEmpty()) {
+                            hits += SearchHit(i, NoteFormat.mergeLineRects(rects), m.snippet, m.matchStartInSnippet, m.matchEndInSnippet)
                         }
                     }
                 }
@@ -116,6 +128,16 @@ class PdfDoc private constructor(
         }
         return hits
     }
+
+    /** Extracts the full plain text of [pageIdx] for Reflow Mode and Read-Aloud. */
+    fun pageText(pageIdx: Int): String = runCatching {
+        if (pageIdx !in 0 until pageCount) return ""
+        val p = page(pageIdx)
+        p.openTextPage().use { tp ->
+            val total = tp.textPageCountChars()
+            if (total <= 0) "" else tp.textPageGetText(0, total).orEmpty()
+        }
+    }.getOrDefault("")
 
     fun links(i: Int): List<PageLink> {
         val out = ArrayList<PageLink>()
@@ -247,6 +269,195 @@ class PdfDoc private constructor(
         if (bands.isEmpty()) null else TextSelection(pageIdx, 0, 0, "", bands)
     }.getOrNull()
 
+    /**
+     * Offloads scanned-page word detection (pixel scan + Connected Components) off the single
+     * [Renderer] thread so tile rendering is never blocked on first tap/drag.
+     */
+    private fun withScannedWordsAsync(
+        renderer: Renderer,
+        pageIdx: Int,
+        textLayerCheck: () -> Pair<Boolean, TextSelection?>,
+        onWords: (List<NormRect>) -> TextSelection?,
+        callback: (TextSelection?) -> Unit,
+    ) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        renderer.call({
+            val (hasTextLayer, textSel) = textLayerCheck()
+            if (hasTextLayer) return@call Triple(true, textSel, null as Bitmap?)
+            val cached = scannedWordsCache[pageIdx]
+            if (cached != null) return@call Triple(false, onWords(cached), null as Bitmap?)
+            Triple(false, null, renderThumb(pageIdx, 900))
+        }) { res ->
+            val triple = res.getOrNull()
+            if (triple == null) {
+                callback(null)
+                return@call
+            }
+            val (done, immediateSel, bmp) = triple
+            if (done || bmp == null) {
+                callback(immediateSel)
+                return@call
+            }
+            scannedExecutor.execute {
+                val sel = try {
+                    val w = bmp.width; val h = bmp.height
+                    val pixels = IntArray(w * h)
+                    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                    val words = ScannedTextDetector.detectWords(pixels, w, h)
+                    scannedWordsCache[pageIdx] = words
+                    onWords(words)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    bmp.recycle()
+                }
+                mainHandler.post { if (!renderer.quit) callback(sel) }
+            }
+        }
+    }
+
+    fun selectWordAtAsync(renderer: Renderer, pageIdx: Int, nx: Float, ny: Float, callback: (TextSelection?) -> Unit) {
+        withScannedWordsAsync(
+            renderer,
+            pageIdx,
+            textLayerCheck = {
+                val p = page(pageIdx)
+                val pt = p.mapDeviceCoordsToPage(0, 0, 10000, 10000, 0, (nx * 10000f).toInt(), (ny * 10000f).toInt())
+                p.openTextPage().use { tp ->
+                    val total = tp.textPageCountChars()
+                    if (total > 0) {
+                        val idx = tp.textPageGetCharIndexAtPos(pt.x.toDouble(), pt.y.toDouble(), 16.0, 16.0)
+                        if (idx !in 0 until total) return@use true to null
+                        var start = idx
+                        var end = idx
+                        while (start > 0 && !tp.textPageGetUnicode(start - 1).isWhitespace()) start--
+                        while (end + 1 < total && !tp.textPageGetUnicode(end + 1).isWhitespace()) end++
+                        return@use true to buildSelection(p, tp, pageIdx, start, end)
+                    }
+                    false to null
+                }
+            },
+            onWords = { words ->
+                val idx = ScannedTextDetector.nearestWordIndex(words, nx, ny)
+                if (idx !in words.indices) null else TextSelection(pageIdx, idx, idx, "", listOf(words[idx]))
+            },
+            callback = callback,
+        )
+    }
+
+    fun selectRangeAsync(renderer: Renderer, pageIdx: Int, anchorChar: Int, nx: Float, ny: Float, callback: (TextSelection?) -> Unit) {
+        withScannedWordsAsync(
+            renderer,
+            pageIdx,
+            textLayerCheck = {
+                val p = page(pageIdx)
+                val pt = p.mapDeviceCoordsToPage(0, 0, 10000, 10000, 0, (nx * 10000f).toInt(), (ny * 10000f).toInt())
+                p.openTextPage().use { tp ->
+                    val total = tp.textPageCountChars()
+                    if (total > 0) {
+                        val idx = tp.textPageGetCharIndexAtPos(pt.x.toDouble(), pt.y.toDouble(), 24.0, 24.0)
+                        if (idx !in 0 until total) return@use true to null
+                        val a = anchorChar.coerceIn(0, total - 1)
+                        return@use true to buildSelection(p, tp, pageIdx, minOf(a, idx), maxOf(a, idx))
+                    }
+                    false to null
+                }
+            },
+            onWords = { words ->
+                val idx = ScannedTextDetector.nearestWordIndex(words, nx, ny)
+                if (idx !in words.indices) null
+                else {
+                    val a = anchorChar.coerceIn(0, words.lastIndex)
+                    val s = minOf(a, idx); val e = maxOf(a, idx)
+                    val merged = NoteFormat.mergeLineRects(words.subList(s, e + 1))
+                    if (merged.isEmpty()) null else TextSelection(pageIdx, s, e, "", merged)
+                }
+            },
+            callback = callback,
+        )
+    }
+
+    fun selectBetweenAsync(
+        renderer: Renderer,
+        pageIdx: Int,
+        startChar: Int,
+        endChar: Int,
+        nx: Float,
+        ny: Float,
+        moveStart: Boolean,
+        callback: (TextSelection?) -> Unit,
+    ) {
+        withScannedWordsAsync(
+            renderer,
+            pageIdx,
+            textLayerCheck = {
+                val p = page(pageIdx)
+                val pt = p.mapDeviceCoordsToPage(0, 0, 10000, 10000, 0, (nx * 10000f).toInt(), (ny * 10000f).toInt())
+                p.openTextPage().use { tp ->
+                    val total = tp.textPageCountChars()
+                    if (total > 0) {
+                        val idx = tp.textPageGetCharIndexAtPos(pt.x.toDouble(), pt.y.toDouble(), 28.0, 28.0)
+                        if (idx !in 0 until total) return@use true to null
+                        val s = (if (moveStart) idx else startChar).coerceIn(0, total - 1)
+                        val e = (if (moveStart) endChar else idx).coerceIn(0, total - 1)
+                        return@use true to buildSelection(p, tp, pageIdx, minOf(s, e), maxOf(s, e))
+                    }
+                    false to null
+                }
+            },
+            onWords = { words ->
+                val idx = ScannedTextDetector.nearestWordIndex(words, nx, ny)
+                if (idx !in words.indices) null
+                else {
+                    val s = (if (moveStart) idx else startChar).coerceIn(0, words.lastIndex)
+                    val e = (if (moveStart) endChar else idx).coerceIn(0, words.lastIndex)
+                    val lo = minOf(s, e); val hi = maxOf(s, e)
+                    val merged = NoteFormat.mergeLineRects(words.subList(lo, hi + 1))
+                    if (merged.isEmpty()) null else TextSelection(pageIdx, lo, hi, "", merged)
+                }
+            },
+            callback = callback,
+        )
+    }
+
+    fun highlightDragAsync(
+        renderer: Renderer,
+        pageIdx: Int,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        rtl: Boolean = false,
+        callback: (TextSelection?) -> Unit,
+    ) {
+        withScannedWordsAsync(
+            renderer,
+            pageIdx,
+            textLayerCheck = {
+                val p = page(pageIdx)
+                p.openTextPage().use { tp ->
+                    val total = tp.textPageCountChars()
+                    if (total > 0) {
+                        val pt1 = p.mapDeviceCoordsToPage(0, 0, 10000, 10000, 0, (x1 * 10000f).toInt(), (y1 * 10000f).toInt())
+                        val pt2 = p.mapDeviceCoordsToPage(0, 0, 10000, 10000, 0, (x2 * 10000f).toInt(), (y2 * 10000f).toInt())
+                        val c1 = tp.textPageGetCharIndexAtPos(pt1.x.toDouble(), pt1.y.toDouble(), 24.0, 24.0)
+                        val c2 = tp.textPageGetCharIndexAtPos(pt2.x.toDouble(), pt2.y.toDouble(), 24.0, 24.0)
+                        if (c1 in 0 until total && c2 in 0 until total) {
+                            return@use true to buildSelection(p, tp, pageIdx, minOf(c1, c2), maxOf(c1, c2))
+                        }
+                        return@use true to null
+                    }
+                    false to null
+                }
+            },
+            onWords = { words ->
+                val bands = ScannedTextDetector.detectLineBands(words, x1, y1, x2, y2, rtl)
+                if (bands.isEmpty()) null else TextSelection(pageIdx, 0, 0, "", bands)
+            },
+            callback = callback,
+        )
+    }
+
     private fun buildSelection(
         p: PdfPage,
         tp: io.legere.pdfiumandroid.PdfTextPage,
@@ -317,6 +528,9 @@ class PdfDoc private constructor(
 
     companion object {
         @Volatile private var core: PdfiumCore? = null
+        private val scannedExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "sahl-scanned-words").apply { isDaemon = true }
+        }
 
         private fun core(c: Context): PdfiumCore =
             core ?: synchronized(this) { core ?: PdfiumCore(c.applicationContext).also { core = it } }

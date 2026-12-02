@@ -16,6 +16,8 @@ class SettingsActivity : Activity() {
     companion object {
         const val PREFS = "sahl_pdf_prefs"
         const val NIGHT = "night_pages"
+        const val READING_THEME = "reading_theme"
+        const val REFLOW_TEXT_SP = "reflow_text_sp"
         const val KEEP_SCREEN = "keep_screen_on"
         const val FLOW_MODE = "flow_mode"
         const val FIT_MODE = "fit_mode"
@@ -133,7 +135,22 @@ class SettingsActivity : Activity() {
         reading.addView(divider())
         reading.addView(switchRow(R.string.crop_margins, CROP_MARGINS, false))
         reading.addView(divider())
-        reading.addView(switchRow(R.string.set_night_default, NIGHT, false))
+        val themeLabels = arrayOf(
+            getString(R.string.theme_light),
+            getString(R.string.theme_night),
+            getString(R.string.theme_sepia),
+            getString(R.string.theme_emerald),
+        )
+        val curTheme = sp.getInt(READING_THEME, if (sp.getBoolean(NIGHT, false)) 1 else 0).coerceIn(0, 3)
+        reading.addView(textRow(getString(R.string.reading_theme), themeLabels[curTheme], pal.accent) { sub ->
+            AlertDialog.Builder(this).setTitle(R.string.reading_theme).setItems(themeLabels) { _, w ->
+                sp.edit()
+                    .putInt(READING_THEME, w)
+                    .putBoolean(NIGHT, w == 1)
+                    .apply()
+                sub.text = themeLabels[w]
+            }.show()
+        })
         reading.addView(divider())
         reading.addView(switchRow(R.string.set_keep_screen, KEEP_SCREEN, true))
         content.addView(reading)
@@ -172,7 +189,7 @@ class SettingsActivity : Activity() {
             setTextColor(pal.sub); setPadding(dp(4), 0, dp(4), dp(10))
         })
         about.addView(divider())
-        about.addView(textRow(getString(R.string.licences), "PDFium · PdfiumAndroidKt · Kotlin", pal.accent) {
+        about.addView(textRow(getString(R.string.licences), "PDFium · PDFBox · ZXing · Kotlin", pal.accent) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.licences)
                 .setMessage(R.string.licences_body)

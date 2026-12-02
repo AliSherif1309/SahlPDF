@@ -1,13 +1,29 @@
 package com.sahl.pdf
 
 import android.content.Context
+import android.graphics.Color
 import android.net.Uri
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSFloat
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDBorderStyleDictionary
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLine
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationSquareCircle
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDCheckBox
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * A native ISO 32000 annotation embedded inside the PDF file (e.g. from Xodo, Adobe Acrobat, etc.).
@@ -20,6 +36,18 @@ data class EmbeddedAnnotation(
     val author: String,
     val bounds: NormRect,
     val snippet: String = "",
+)
+
+/**
+ * A fillable AcroForm field (text field or checkbox) on a PDF page.
+ */
+data class FormField(
+    val page: Int,
+    val fieldName: String,
+    val kind: String, // "text" or "checkbox"
+    val value: String,
+    val checked: Boolean,
+    val bounds: NormRect,
 )
 
 /**
@@ -64,6 +92,50 @@ object EmbeddedAnnotations {
             maxOf(l, r).coerceIn(0f, 1f),
             maxOf(t, b).coerceIn(0f, 1f),
         )
+    }
+
+    /** Inverse of [toNormRect] for a single normalized [0..1] point -> PDF (x, y) in page space. */
+    fun fromNormPoint(
+        nx: Float,
+        ny: Float,
+        boxLlx: Float,
+        boxLly: Float,
+        boxUrx: Float,
+        boxUry: Float,
+        rotationDeg: Int,
+    ): Pair<Float, Float> {
+        val bw = (boxUrx - boxLlx).coerceAtLeast(1f)
+        val bh = (boxUry - boxLly).coerceAtLeast(1f)
+        val cx = nx.coerceIn(0f, 1f)
+        val cy = ny.coerceIn(0f, 1f)
+        val (ux, uy) = when (((rotationDeg % 360) + 360) % 360) {
+            90 -> cy to (1f - cx)
+            180 -> (1f - cx) to (1f - cy)
+            270 -> (1f - cy) to cx
+            else -> cx to cy
+        }
+        return (boxLlx + ux * bw) to (boxUry - uy * bh)
+    }
+
+    /** Inverse of [toNormRect] -> floatArrayOf(llx, lly, urx, ury). */
+    fun fromNormRect(
+        nr: NormRect,
+        boxLlx: Float,
+        boxLly: Float,
+        boxUrx: Float,
+        boxUry: Float,
+        rotationDeg: Int,
+    ): FloatArray {
+        val (x1, y1) = fromNormPoint(nr.left, nr.top, boxLlx, boxLly, boxUrx, boxUry, rotationDeg)
+        val (x2, y2) = fromNormPoint(nr.right, nr.bottom, boxLlx, boxLly, boxUrx, boxUry, rotationDeg)
+        return floatArrayOf(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    }
+
+    private fun toPdColor(color: Int): PDColor {
+        val r = Color.red(color) / 255f
+        val g = Color.green(color) / 255f
+        val b = Color.blue(color) / 255f
+        return PDColor(floatArrayOf(r, g, b), PDDeviceRGB.INSTANCE)
     }
 
     /** Loads all interactive/commented native PDF annotations from [uri]. */
@@ -153,6 +225,284 @@ object EmbeddedAnnotations {
                 val popup = (removed as? PDAnnotationMarkup)?.popup
                 if (popup != null) annots.remove(popup)
                 page.annotations = annots
+                doc.save(out)
+                return true
+            }
+        }
+    }
+
+    /**
+     * Saves Sahl highlights, markups, sticky notes, ink strokes, shapes, free text, and signatures
+     * as native ISO 32000 PDF annotations so they remain editable in Adobe Acrobat, Xodo, and Preview.
+     */
+    fun saveAnnotations(
+        c: Context,
+        srcUri: Uri,
+        password: String?,
+        annotations: List<Library.AnnotationEntry>,
+        inks: List<Library.InkStroke>,
+        shapes: List<Library.ShapeEntry>,
+        signatures: List<Library.SignaturePlacement>,
+        out: OutputStream,
+    ): Boolean {
+        ensureInit(c)
+        val ins = c.contentResolver.openInputStream(srcUri) ?: return false
+        ins.use { stream ->
+            val pd = if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
+            else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
+            pd.use { doc ->
+                val pageCount = doc.numberOfPages
+
+                for (a in annotations) {
+                    if (a.page !in 0 until pageCount || a.rects.isEmpty()) continue
+                    val page = doc.getPage(a.page)
+                    val box = page.cropBox ?: page.mediaBox ?: continue
+                    val rot = page.rotation
+                    val notePlain = if (a.note.isNotBlank()) NoteFormat.decode(a.note).toString().trim() else ""
+
+                    if (a.style == "sticky") {
+                        val coords = fromNormRect(a.rects.first(), box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                        val sticky = PDAnnotationText().apply {
+                            rectangle = PDRectangle(coords[0], coords[1], max(18f, coords[2] - coords[0]), max(18f, coords[3] - coords[1]))
+                            color = toPdColor(a.color)
+                            contents = notePlain.ifBlank { a.text }
+                            titlePopup = "Sahl PDF"
+                            name = PDAnnotationText.NAME_NOTE
+                        }
+                        page.annotations.add(sticky)
+                        continue
+                    }
+
+                    val subType = when (a.style) {
+                        "underline" -> PDAnnotationTextMarkup.SUB_TYPE_UNDERLINE
+                        "strikeout" -> PDAnnotationTextMarkup.SUB_TYPE_STRIKEOUT
+                        "squiggly" -> PDAnnotationTextMarkup.SUB_TYPE_SQUIGGLY
+                        else -> PDAnnotationTextMarkup.SUB_TYPE_HIGHLIGHT
+                    }
+                    val quads = FloatArray(a.rects.size * 8)
+                    var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+                    var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                    for ((idx, nr) in a.rects.withIndex()) {
+                        val c4 = fromNormRect(nr, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                        val llx = c4[0]; val lly = c4[1]; val urx = c4[2]; val ury = c4[3]
+                        minX = min(minX, llx); minY = min(minY, lly)
+                        maxX = max(maxX, urx); maxY = max(maxY, ury)
+                        val off = idx * 8
+                        quads[off] = llx; quads[off + 1] = ury
+                        quads[off + 2] = urx; quads[off + 3] = ury
+                        quads[off + 4] = llx; quads[off + 5] = lly
+                        quads[off + 6] = urx; quads[off + 7] = lly
+                    }
+                    val markup = PDAnnotationTextMarkup(subType).apply {
+                        rectangle = PDRectangle(minX, minY, max(1f, maxX - minX), max(1f, maxY - minY))
+                        quadPoints = quads
+                        color = toPdColor(a.color)
+                        if (subType == PDAnnotationTextMarkup.SUB_TYPE_HIGHLIGHT) constantOpacity = 0.45f
+                        contents = notePlain.ifBlank { a.text }
+                        titlePopup = "Sahl PDF"
+                    }
+                    page.annotations.add(markup)
+                }
+
+                for (s in inks) {
+                    if (s.page !in 0 until pageCount || s.points.size < 2) continue
+                    val page = doc.getPage(s.page)
+                    val box = page.cropBox ?: page.mediaBox ?: continue
+                    val rot = page.rotation
+                    val strokeArr = COSArray()
+                    var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+                    var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                    for (k in 0 until s.points.size - 1 step 2) {
+                        val (px, py) = fromNormPoint(s.points[k], s.points[k + 1], box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                        strokeArr.add(COSFloat(px))
+                        strokeArr.add(COSFloat(py))
+                        minX = min(minX, px); minY = min(minY, py)
+                        maxX = max(maxX, px); maxY = max(maxY, py)
+                    }
+                    val inkList = COSArray().apply { add(strokeArr) }
+                    val ink = PDAnnotationMarkup().apply {
+                        cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_INK)
+                        cosObject.setItem(COSName.INKLIST, inkList)
+                        rectangle = PDRectangle(minX - 4f, minY - 4f, max(8f, maxX - minX + 8f), max(8f, maxY - minY + 8f))
+                        color = toPdColor(s.color)
+                        if (Color.alpha(s.color) < 220) constantOpacity = 0.4f
+                        borderStyle = PDBorderStyleDictionary().apply { width = max(1.5f, s.width * box.width) }
+                        titlePopup = "Sahl PDF"
+                    }
+                    page.annotations.add(ink)
+                }
+
+                for (sh in shapes) {
+                    if (sh.page !in 0 until pageCount) continue
+                    val page = doc.getPage(sh.page)
+                    val box = page.cropBox ?: page.mediaBox ?: continue
+                    val rot = page.rotation
+                    val c4 = fromNormRect(
+                        NormRect(min(sh.x1, sh.x2), min(sh.y1, sh.y2), max(sh.x1, sh.x2), max(sh.y1, sh.y2)),
+                        box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot,
+                    )
+                    val rect = PDRectangle(c4[0], c4[1], max(4f, c4[2] - c4[0]), max(4f, c4[3] - c4[1]))
+                    val border = PDBorderStyleDictionary().apply { width = max(1.5f, sh.width * box.width) }
+                    when (sh.kind) {
+                        "rect", "circle" -> {
+                            val sub = if (sh.kind == "circle") PDAnnotationSquareCircle.SUB_TYPE_CIRCLE else PDAnnotationSquareCircle.SUB_TYPE_SQUARE
+                            val ann = PDAnnotationSquareCircle(sub).apply {
+                                rectangle = rect
+                                color = toPdColor(sh.color)
+                                borderStyle = border
+                                titlePopup = "Sahl PDF"
+                            }
+                            page.annotations.add(ann)
+                        }
+                        "arrow" -> {
+                            val (px1, py1) = fromNormPoint(sh.x1, sh.y1, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                            val (px2, py2) = fromNormPoint(sh.x2, sh.y2, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                            val line = PDAnnotationLine().apply {
+                                rectangle = rect
+                                line = floatArrayOf(px1, py1, px2, py2)
+                                endPointEndingStyle = PDAnnotationLine.LE_OPEN_ARROW
+                                color = toPdColor(sh.color)
+                                borderStyle = border
+                                titlePopup = "Sahl PDF"
+                            }
+                            page.annotations.add(line)
+                        }
+                        "text" -> {
+                            val ft = PDAnnotationMarkup().apply {
+                                cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_FREETEXT)
+                                cosObject.setString(COSName.DA, "/Helv 12 Tf 0 0 0 rg")
+                                rectangle = rect
+                                contents = sh.text
+                                color = toPdColor(sh.color)
+                                titlePopup = "Sahl PDF"
+                            }
+                            page.annotations.add(ft)
+                        }
+                    }
+                }
+
+                for (sig in signatures) {
+                    if (sig.page !in 0 until pageCount) continue
+                    val page = doc.getPage(sig.page)
+                    val box = page.cropBox ?: page.mediaBox ?: continue
+                    val rot = page.rotation
+                    val c4 = fromNormRect(sig.rect, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                    val rect = PDRectangle(c4[0], c4[1], max(12f, c4[2] - c4[0]), max(12f, c4[3] - c4[1]))
+                    if (sig.stampText.isNotBlank()) {
+                        val stamp = PDAnnotationMarkup().apply {
+                            cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_FREETEXT)
+                            cosObject.setString(COSName.DA, "/Helv 12 Tf 0 0 0 rg")
+                            rectangle = rect
+                            contents = sig.stampText
+                            color = toPdColor(sig.color)
+                            titlePopup = "Sahl PDF"
+                        }
+                        page.annotations.add(stamp)
+                    } else if (sig.strokes.isNotEmpty()) {
+                        val inkList = COSArray()
+                        for (pts in sig.strokes) {
+                            if (pts.size < 2) continue
+                            val arr = COSArray()
+                            for (k in 0 until pts.size - 1 step 2) {
+                                val nx = sig.rect.left + pts[k] * sig.rect.width
+                                val ny = sig.rect.top + pts[k + 1] * sig.rect.height
+                                val (px, py) = fromNormPoint(nx, ny, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                                arr.add(COSFloat(px))
+                                arr.add(COSFloat(py))
+                            }
+                            inkList.add(arr)
+                        }
+                        val ink = PDAnnotationMarkup().apply {
+                            cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_INK)
+                            cosObject.setItem(COSName.INKLIST, inkList)
+                            rectangle = rect
+                            color = toPdColor(sig.color)
+                            borderStyle = PDBorderStyleDictionary().apply { width = 2f }
+                            titlePopup = "Sahl PDF"
+                        }
+                        page.annotations.add(ink)
+                    }
+                }
+
+                doc.save(out)
+                return true
+            }
+        }
+    }
+
+    /** Loads AcroForm text fields and checkboxes from [uri]. */
+    fun loadFormFields(c: Context, uri: Uri, password: String? = null): List<FormField> {
+        ensureInit(c)
+        val out = ArrayList<FormField>()
+        val ins = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null } ?: return out
+        ins.use { stream ->
+            val doc = try {
+                if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
+                else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
+            } catch (_: Throwable) {
+                return out
+            }
+            doc.use { pd ->
+                val acroForm = pd.documentCatalog?.acroForm ?: return out
+                val pageMap = HashMap<com.tom_roush.pdfbox.cos.COSDictionary, Int>()
+                for (i in 0 until pd.numberOfPages) {
+                    pageMap[pd.getPage(i).cosObject] = i
+                }
+                for (field in acroForm.fieldTree) {
+                    val kind = when (field) {
+                        is PDTextField -> "text"
+                        is PDCheckBox -> "checkbox"
+                        else -> continue
+                    }
+                    val fullName = field.fullyQualifiedName ?: continue
+                    val value = (field as? PDTextField)?.value.orEmpty()
+                    val checked = (field as? PDCheckBox)?.isChecked ?: false
+                    for (w in field.widgets) {
+                        val wPage = w.page ?: continue
+                        val pageIdx = pageMap[wPage.cosObject] ?: continue
+                        val box = wPage.cropBox ?: wPage.mediaBox ?: continue
+                        val rect = w.rectangle ?: continue
+                        val norm = toNormRect(
+                            rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY,
+                            box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY,
+                            wPage.rotation,
+                        )
+                        out += FormField(pageIdx, fullName, kind, value, checked, norm)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /** Fills a [PDTextField] or [PDCheckBox] named [fieldName] and writes the updated PDF to [out]. */
+    fun fillFormField(
+        c: Context,
+        srcUri: Uri,
+        password: String?,
+        fieldName: String,
+        textValue: String?,
+        checked: Boolean?,
+        out: OutputStream,
+    ): Boolean {
+        ensureInit(c)
+        val ins = c.contentResolver.openInputStream(srcUri) ?: return false
+        ins.use { stream ->
+            val pd = if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
+            else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
+            pd.use { doc ->
+                val acroForm = doc.documentCatalog?.acroForm ?: return false
+                val field = acroForm.getField(fieldName) ?: return false
+                when (field) {
+                    is PDTextField -> {
+                        acroForm.needAppearances = true
+                        field.value = textValue.orEmpty()
+                    }
+                    is PDCheckBox -> {
+                        if (checked == true) field.check() else field.unCheck()
+                    }
+                    else -> return false
+                }
                 doc.save(out)
                 return true
             }

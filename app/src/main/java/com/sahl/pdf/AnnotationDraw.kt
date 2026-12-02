@@ -185,6 +185,58 @@ class AnnotationDraw(private val unit: Float) {
         }
     }
 
+    fun drawSignature(
+        canvas: Canvas,
+        pageDst: RectF,
+        crop: NormRect,
+        sig: Library.SignaturePlacement,
+    ) {
+        val cw = max(0.05f, crop.width)
+        val ch = max(0.05f, crop.height)
+        val rl = ((sig.rect.left - crop.left) / cw).coerceIn(0f, 1f)
+        val rt = ((sig.rect.top - crop.top) / ch).coerceIn(0f, 1f)
+        val rr = ((sig.rect.right - crop.left) / cw).coerceIn(0f, 1f)
+        val rb = ((sig.rect.bottom - crop.top) / ch).coerceIn(0f, 1f)
+        if (rr <= rl || rb <= rt) return
+        val l = pageDst.left + rl * pageDst.width()
+        val t = pageDst.top + rt * pageDst.height()
+        val r = pageDst.left + rr * pageDst.width()
+        val b = pageDst.top + rb * pageDst.height()
+        val boxW = r - l
+        val boxH = b - t
+
+        if (sig.stampText.isNotBlank()) {
+            linePaint.color = sig.color or 0xFF000000.toInt()
+            linePaint.strokeWidth = max(1.5f, boxH * 0.08f)
+            canvas.drawRoundRect(l, t, r, b, 6f * unit, 6f * unit, linePaint)
+            textPaint.color = sig.color or 0xFF000000.toInt()
+            textPaint.textSize = max(10f, boxH * 0.56f)
+            val tw = textPaint.measureText(sig.stampText)
+            if (tw > boxW * 0.9f && tw > 0f) {
+                textPaint.textSize = textPaint.textSize * (boxW * 0.9f / tw)
+            }
+            val fm = textPaint.fontMetrics
+            val ty = (t + b) / 2f - (fm.ascent + fm.descent) / 2f
+            val tx = (l + r - textPaint.measureText(sig.stampText)) / 2f
+            canvas.drawText(sig.stampText, tx, ty, textPaint)
+            return
+        }
+
+        inkPaint.color = sig.color or 0xFF000000.toInt()
+        inkPaint.strokeWidth = max(1.8f, min(boxW, boxH) * 0.055f)
+        for (pts in sig.strokes) {
+            if (pts.size < 2) continue
+            path.reset()
+            for (k in 0 until pts.size - 1 step 2) {
+                val sx = l + pts[k] * boxW
+                val sy = t + pts[k + 1] * boxH
+                if (k == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+            }
+            if (pts.size == 2) canvas.drawPoint(l + pts[0] * boxW, t + pts[1] * boxH, inkPaint)
+            else canvas.drawPath(path, inkPaint)
+        }
+    }
+
     fun drawPageOverlays(
         canvas: Canvas,
         pageIdx: Int,
@@ -194,6 +246,7 @@ class AnnotationDraw(private val unit: Float) {
         inks: List<Library.InkStroke>,
         shapes: List<Library.ShapeEntry>,
         night: Boolean = false,
+        signatures: List<Library.SignaturePlacement> = emptyList(),
     ) {
         for (a in annotations) {
             if (a.page == pageIdx) drawNormRects(canvas, pageDst, crop, a.rects, a.color, dot = a.note.isNotBlank(), style = a.style, night = night)
@@ -203,6 +256,9 @@ class AnnotationDraw(private val unit: Float) {
         }
         for (sh in shapes) {
             if (sh.page == pageIdx) drawShape(canvas, pageDst, crop, sh.kind, sh.x1, sh.y1, sh.x2, sh.y2, sh.color, sh.width, sh.text)
+        }
+        for (sig in signatures) {
+            if (sig.page == pageIdx) drawSignature(canvas, pageDst, crop, sig)
         }
     }
 }

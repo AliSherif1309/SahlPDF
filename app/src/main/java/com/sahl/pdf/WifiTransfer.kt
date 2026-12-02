@@ -4,21 +4,28 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.security.SecureRandom
 import java.util.concurrent.Executors
+import kotlin.math.min
 
 /**
- * Lightweight local HTTP server for "Send from phone" over Wi-Fi with a 6-digit code.
- * Zero external dependencies; uses standard Java sockets.
+ * Lightweight local HTTP server for Wi-Fi Transfer Pro with a 6-digit PIN:
+ * - Streaming multipart upload directly to temp files on disk (O(1) RAM, safe for large PDFs)
+ * - Browse & download PDFs from the device library back to a PC/phone
  */
 class WifiTransfer(
     private val context: Context,
@@ -65,13 +72,15 @@ class WifiTransfer(
 
     private fun handle(socket: Socket) {
         socket.use { s ->
-            s.soTimeout = 30_000
-            val inp = BufferedInputStream(s.getInputStream(), 16384)
+            s.soTimeout = 120_000
+            val inp = BufferedInputStream(s.getInputStream(), 32768)
             val requestLine = readLine(inp) ?: return
             val parts = requestLine.split(' ')
             if (parts.size < 2) return
             val method = parts[0]
-            val path = parts[1].substringBefore('?')
+            val rawTarget = parts[1]
+            val path = rawTarget.substringBefore('?')
+            val query = parseQuery(rawTarget.substringAfter('?', ""))
 
             val headers = HashMap<String, String>()
             while (true) {
@@ -86,16 +95,49 @@ class WifiTransfer(
                 return
             }
 
+            if (method == "GET" && path == "/api/files") {
+                if (query["code"] != code) {
+                    respond(s, "403 Forbidden", "text/plain; charset=utf-8", "Wrong code / الرمز غير صحيح".toByteArray())
+                    return
+                }
+                val arr = JSONArray()
+                for ((idx, item) in listDownloadable().withIndex()) {
+                    arr.put(JSONObject().apply {
+                        put("id", idx)
+                        put("name", item.name)
+                        put("size", item.size)
+                    })
+                }
+                respond(s, "200 OK", "application/json; charset=utf-8", arr.toString().toByteArray(Charsets.UTF_8))
+                return
+            }
+
+            if (method == "GET" && path == "/download") {
+                if (query["code"] != code) {
+                    respond(s, "403 Forbidden", "text/plain; charset=utf-8", "Wrong code / الرمز غير صحيح".toByteArray())
+                    return
+                }
+                val id = query["id"]?.toIntOrNull()
+                val items = listDownloadable()
+                val item = if (id != null && id in items.indices) items[id] else null
+                if (item == null) {
+                    respond(s, "404 Not Found", "text/plain; charset=utf-8", "Not found".toByteArray())
+                    return
+                }
+                streamDownload(s, item)
+                return
+            }
+
             if (method == "POST" && path == "/upload") {
                 val ct = headers["content-type"].orEmpty()
                 val len = headers["content-length"]?.toLongOrNull() ?: -1L
                 val boundary = ct.substringAfter("boundary=", "").trim().trim('"')
-                if (boundary.isEmpty() || len <= 0 || len > 256L * 1024 * 1024) {
+                if (boundary.isEmpty() || len <= 0 || len > 512L * 1024 * 1024) {
                     respond(s, "400 Bad Request", "text/plain; charset=utf-8", "Bad request".toByteArray())
                     return
                 }
-                val body = readExact(inp, len.toInt())
-                val result = processMultipart(body, "--$boundary".toByteArray(Charsets.ISO_8859_1))
+                val parsed = parseMultipartStream(inp, len, boundary, context.cacheDir)
+                val result = commitParsedUpload(parsed)
                 when (result) {
                     -1 -> respond(s, "403 Forbidden", "text/plain; charset=utf-8", "Wrong code / الرمز غير صحيح".toByteArray())
                     0 -> respond(s, "400 Bad Request", "text/plain; charset=utf-8", "No PDF selected / لم يتم اختيار ملف PDF".toByteArray())
@@ -108,51 +150,93 @@ class WifiTransfer(
         }
     }
 
-    private fun processMultipart(body: ByteArray, boundary: ByteArray): Int {
-        var givenCode = ""
-        val files = ArrayList<Pair<String, ByteArray>>()
-        var pos = indexOf(body, boundary, 0)
-        while (pos >= 0) {
-            val partStart = pos + boundary.size
-            if (partStart + 2 <= body.size && body[partStart] == '-'.code.toByte() && body[partStart + 1] == '-'.code.toByte()) break
-            val headerStart = if (partStart + 2 <= body.size && body[partStart] == '\r'.code.toByte() && body[partStart + 1] == '\n'.code.toByte()) partStart + 2 else partStart
-            val headerEnd = indexOf(body, "\r\n\r\n".toByteArray(Charsets.ISO_8859_1), headerStart)
-            if (headerEnd < 0) break
-            val headerText = String(body, headerStart, headerEnd - headerStart, Charsets.UTF_8)
-            val dataStart = headerEnd + 4
-            val nextBoundary = indexOf(body, boundary, dataStart)
-            if (nextBoundary < 0) break
-            var dataEnd = nextBoundary
-            if (dataEnd >= 2 && body[dataEnd - 2] == '\r'.code.toByte() && body[dataEnd - 1] == '\n'.code.toByte()) dataEnd -= 2
+    private data class DownloadItem(val name: String, val size: Long, val file: File?, val uri: Uri?)
 
-            val name = Regex("""name="([^"]+)"""").find(headerText)?.groupValues?.get(1) ?: ""
-            val filename = Regex("""filename="([^"]*)"""").find(headerText)?.groupValues?.get(1)
-            if (name == "code") {
-                givenCode = String(body, dataStart, dataEnd - dataStart, Charsets.UTF_8).trim()
-            } else if (filename != null && filename.isNotBlank() && dataEnd > dataStart) {
-                val slice = body.copyOfRange(dataStart, dataEnd)
-                files += filename to slice
+    private fun listDownloadable(): List<DownloadItem> {
+        val out = ArrayList<DownloadItem>()
+        val seenNames = HashSet<String>()
+        for (b in Library.all(context)) {
+            val u = Uri.parse(b.uri)
+            val f = if (u.scheme == "file") File(u.path ?: "") else null
+            if (f != null && !f.exists()) continue
+            val sz = if (f != null) f.length() else b.size
+            if (seenNames.add(b.name)) {
+                out += DownloadItem(b.name, sz, f, u)
             }
-            pos = nextBoundary
         }
+        val dir = targetDir()
+        dir.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".pdf") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.forEach { f ->
+                if (seenNames.add(f.name)) {
+                    out += DownloadItem(f.name, f.length(), f, Uri.fromFile(f))
+                }
+            }
+        return out
+    }
 
-        if (givenCode != code) return -1
-        if (files.isEmpty()) return 0
+    private fun streamDownload(s: Socket, item: DownloadItem) {
+        val ins: InputStream? = try {
+            when {
+                item.file != null -> FileInputStream(item.file)
+                item.uri != null -> context.contentResolver.openInputStream(item.uri)
+                else -> null
+            }
+        } catch (_: Throwable) { null }
+        if (ins == null) {
+            respond(s, "404 Not Found", "text/plain; charset=utf-8", "Not found".toByteArray())
+            return
+        }
+        ins.use { src ->
+            val safeName = item.name.replace("\"", "_")
+            val lenLine = if (item.size > 0L) "Content-Length: ${item.size}\r\n" else ""
+            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n" +
+                "Content-Disposition: attachment; filename=\"$safeName\"\r\n" +
+                lenLine + "Connection: close\r\n\r\n"
+            val os = s.getOutputStream()
+            os.write(hdr.toByteArray(Charsets.ISO_8859_1))
+            val buf = ByteArray(32768)
+            while (true) {
+                val r = src.read(buf)
+                if (r <= 0) break
+                os.write(buf, 0, r)
+            }
+            os.flush()
+        }
+    }
+
+    private fun commitParsedUpload(parsed: ParsedMultipart): Int {
+        val givenCode = parsed.fields["code"].orEmpty().trim()
+        if (givenCode != code) {
+            for ((_, tmp) in parsed.files) runCatching { tmp.delete() }
+            return -1
+        }
+        if (parsed.files.isEmpty()) return 0
 
         val dir = targetDir()
         var saved = 0
-        for ((rawName, bytes) in files) {
-            val clean = rawName.substringAfterLast('/').substringAfterLast('\\')
-                .replace(Regex("""[^\w.\-\u0600-\u06FF ]+"""), "_").trim().ifBlank { "book.pdf" }
-            val finalName = if (clean.lowercase().endsWith(".pdf")) clean else "$clean.pdf"
-            val out = uniqueFile(dir, finalName)
-            FileOutputStream(out).use { it.write(bytes) }
-            MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf("application/pdf"), null)
-            val uri = Uri.fromFile(out)
-            val key = Library.keyFor(uri, out.name, out.length())
-            Library.upsert(context, Book(key, uri.toString(), out.name, out.length(), 0, 0, System.currentTimeMillis()))
-            onReceived(out, out.name)
-            saved++
+        for ((rawName, tmpFile) in parsed.files) {
+            try {
+                if (!tmpFile.exists() || tmpFile.length() <= 0L) continue
+                val clean = rawName.substringAfterLast('/').substringAfterLast('\\')
+                    .replace(Regex("""[^\w.\-\u0600-\u06FF ]+"""), "_").trim().ifBlank { "book.pdf" }
+                val finalName = if (clean.lowercase().endsWith(".pdf")) clean else "$clean.pdf"
+                val out = uniqueFile(dir, finalName)
+                if (!tmpFile.renameTo(out)) {
+                    FileInputStream(tmpFile).use { src ->
+                        FileOutputStream(out).use { dst -> src.copyTo(dst, 32768) }
+                    }
+                    tmpFile.delete()
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(out.absolutePath), arrayOf("application/pdf"), null)
+                val uri = Uri.fromFile(out)
+                val key = Library.keyFor(uri, out.name, out.length())
+                Library.upsert(context, Book(key, uri.toString(), out.name, out.length(), 0, 0, System.currentTimeMillis()))
+                onReceived(out, out.name)
+                saved++
+            } finally {
+                if (tmpFile.exists()) runCatching { tmpFile.delete() }
+            }
         }
         return saved
     }
@@ -195,28 +279,18 @@ class WifiTransfer(
         return buf.toString("UTF-8")
     }
 
-    private fun readExact(inp: InputStream, len: Int): ByteArray {
-        val out = ByteArray(len)
-        var off = 0
-        while (off < len) {
-            val r = inp.read(out, off, len - off)
-            if (r <= 0) break
-            off += r
+    private fun parseQuery(qs: String): Map<String, String> {
+        if (qs.isBlank()) return emptyMap()
+        val map = HashMap<String, String>()
+        for (pair in qs.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val k = runCatching { URLDecoder.decode(pair.substring(0, eq), "UTF-8") }.getOrDefault("")
+                val v = runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrDefault("")
+                if (k.isNotEmpty()) map[k] = v
+            }
         }
-        return if (off == len) out else out.copyOf(off)
-    }
-
-    private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int): Int {
-        if (needle.isEmpty()) return from
-        val limit = haystack.size - needle.size
-        var i = from
-        while (i <= limit) {
-            var j = 0
-            while (j < needle.size && haystack[i + j] == needle[j]) j++
-            if (j == needle.size) return i
-            i++
-        }
-        return -1
+        return map
     }
 
     private fun localIp(): String {
@@ -244,30 +318,45 @@ class WifiTransfer(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sahl PDF · سهل PDF</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#0b110f;color:#fff;margin:0;padding:24px;display:flex;justify-content:center}
-.card{max-width:420px;width:100%;background:#131c19;border-radius:20px;padding:24px;box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:#0b110f;color:#fff;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;gap:18px}
+.card{max-width:460px;width:100%;background:#131c19;border-radius:20px;padding:24px;box-sizing:border-box;border:1px solid #22302b}
 h1{margin:0 0 6px;font-size:22px;color:#f5c84c}
-p{color:#9aa3ab;font-size:14px;margin:0 0 18px}
+h2{margin:0 0 8px;font-size:17px;color:#f5c84c}
+p{color:#9aa3ab;font-size:14px;margin:0 0 14px}
 label{display:block;font-size:14px;margin:14px 0 6px}
 input[type=text],input[type=file]{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid #2b3035;background:#0b110f;color:#fff;font-size:16px}
-button{width:100%;margin-top:18px;padding:14px;border:0;border-radius:14px;background:#0e6b4e;color:#fff;font-size:16px;font-weight:700;cursor:pointer}
+button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:14px;background:#0e6b4e;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer}
+button.sec{background:#1b2823;border:1px solid #2d423a}
 #st{margin-top:14px;font-size:14px;color:#f5c84c;min-height:20px}
+.file-row{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;margin-top:8px;background:#0b110f;border-radius:12px;border:1px solid #22302b;gap:10px}
+.file-name{font-size:14px;word-break:break-word;flex:1}
+.dl-btn{background:#0e6b4e;color:#fff;text-decoration:none;padding:7px 12px;border-radius:10px;font-size:13px;font-weight:700;white-space:nowrap}
 </style>
 </head>
 <body>
 <div class="card">
 <h1>Sahl PDF · سهل PDF</h1>
-<p>Send PDFs to your TV / أرسل ملفات PDF إلى التلفاز</p>
+<p>Send PDFs to this device / أرسل ملفات PDF إلى هذا الجهاز</p>
 <form id="f">
 <label>6-digit code / الرمز المكون من 6 أرقام</label>
-<input type="text" name="code" inputmode="numeric" maxlength="6" required placeholder="000000">
+<input type="text" id="pin" name="code" inputmode="numeric" maxlength="6" required placeholder="000000">
 <label>PDF files / ملفات PDF</label>
 <input type="file" name="pdf" accept="application/pdf,.pdf" multiple required>
 <button type="submit">Send / إرسال</button>
 </form>
 <div id="st"></div>
 </div>
+<div class="card">
+<h2>Device Library / مكتبة الجهاز</h2>
+<p>Browse and download PDFs from this device / تصفح وحمّل الملفات من هذا الجهاز</p>
+<button type="button" class="sec" id="loadBtn">Load Files / عرض الملفات</button>
+<div id="files"></div>
+</div>
 <script>
+const pinInput = document.getElementById('pin');
+const qCode = new URLSearchParams(location.search).get('code');
+if (qCode) pinInput.value = qCode;
+
 document.getElementById('f').onsubmit = async (e) => {
   e.preventDefault();
   const st = document.getElementById('st');
@@ -278,7 +367,191 @@ document.getElementById('f').onsubmit = async (e) => {
     if (res.ok) e.target.querySelector('input[type=file]').value = '';
   } catch (err) { st.textContent = 'Error / خطأ: ' + err; }
 };
+
+async function loadFiles() {
+  const c = pinInput.value.trim();
+  const box = document.getElementById('files');
+  if (!c) { box.textContent = 'Enter the 6-digit code above / أدخل الرمز أعلاه'; return; }
+  box.textContent = 'Loading… / جارٍ التحميل…';
+  try {
+    const res = await fetch('/api/files?code=' + encodeURIComponent(c));
+    if (!res.ok) { box.textContent = await res.text(); return; }
+    const list = await res.json();
+    if (!list.length) { box.textContent = 'No PDFs / لا توجد ملفات'; return; }
+    box.innerHTML = '';
+    for (const item of list) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      const span = document.createElement('span');
+      span.className = 'file-name';
+      span.textContent = item.name;
+      const a = document.createElement('a');
+      a.className = 'dl-btn';
+      a.href = '/download?code=' + encodeURIComponent(c) + '&id=' + item.id;
+      a.textContent = 'Download / تحميل';
+      row.appendChild(span);
+      row.appendChild(a);
+      box.appendChild(row);
+    }
+  } catch (err) { box.textContent = 'Error / خطأ: ' + err; }
+}
+document.getElementById('loadBtn').onclick = loadFiles;
+if (qCode) loadFiles();
 </script>
 </body>
 </html>"""
+
+    internal data class ParsedMultipart(
+        val fields: Map<String, String>,
+        val files: List<Pair<String, File>>,
+    )
+
+    companion object {
+        private val HEADER_END = "\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+
+        /**
+         * Streams a `multipart/form-data` request body directly to temp files on disk using a
+         * bounded 64 KB rolling buffer, avoiding whole-file RAM allocation.
+         */
+        internal fun parseMultipartStream(
+            inp: InputStream,
+            contentLength: Long,
+            boundary: String,
+            tempDir: File,
+        ): ParsedMultipart {
+            val fields = HashMap<String, String>()
+            val files = ArrayList<Pair<String, File>>()
+            val boundBytes = "--$boundary".toByteArray(Charsets.ISO_8859_1)
+            val delimBytes = "\r\n--$boundary".toByteArray(Charsets.ISO_8859_1)
+
+            val buf = ByteArray(65536)
+            var pos = 0
+            var len = 0
+            var remaining = contentLength
+            var eof = false
+
+            fun compactAndFill(): Int {
+                if (pos > 0) {
+                    val avail = len - pos
+                    if (avail > 0) System.arraycopy(buf, pos, buf, 0, avail)
+                    len = avail
+                    pos = 0
+                }
+                if (eof || remaining <= 0L || len >= buf.size) return 0
+                var totalRead = 0
+                while (len < buf.size && remaining > 0L) {
+                    val want = min((buf.size - len).toLong(), remaining).toInt()
+                    val r = inp.read(buf, len, want)
+                    if (r <= 0) {
+                        eof = true
+                        break
+                    }
+                    len += r
+                    remaining -= r
+                    totalRead += r
+                }
+                return totalRead
+            }
+
+            fun indexOfInBuf(needle: ByteArray, from: Int): Int {
+                if (needle.isEmpty()) return from
+                val limit = len - needle.size
+                var i = from
+                while (i <= limit) {
+                    var j = 0
+                    while (j < needle.size && buf[i + j] == needle[j]) j++
+                    if (j == needle.size) return i
+                    i++
+                }
+                return -1
+            }
+
+            compactAndFill()
+            // Find first boundary
+            while (true) {
+                val idx = indexOfInBuf(boundBytes, pos)
+                if (idx >= 0) {
+                    pos = idx + boundBytes.size
+                    break
+                }
+                val keep = min(len - pos, boundBytes.size)
+                if (len - pos > keep) pos = len - keep
+                if (compactAndFill() == 0 && indexOfInBuf(boundBytes, pos) < 0) {
+                    return ParsedMultipart(fields, files)
+                }
+            }
+
+            while (true) {
+                if (len - pos < 4) compactAndFill()
+                if (pos + 2 <= len && buf[pos] == '-'.code.toByte() && buf[pos + 1] == '-'.code.toByte()) {
+                    break
+                }
+                if (pos + 2 <= len && buf[pos] == '\r'.code.toByte() && buf[pos + 1] == '\n'.code.toByte()) {
+                    pos += 2
+                }
+                // Read headers until \r\n\r\n
+                var hdrEnd = indexOfInBuf(HEADER_END, pos)
+                while (hdrEnd < 0) {
+                    if (compactAndFill() == 0) break
+                    hdrEnd = indexOfInBuf(HEADER_END, pos)
+                }
+                if (hdrEnd < 0) break
+
+                val headerText = String(buf, pos, hdrEnd - pos, Charsets.UTF_8)
+                pos = hdrEnd + HEADER_END.size
+
+                val name = Regex("""name="([^"]+)"""").find(headerText)?.groupValues?.get(1) ?: ""
+                val filename = Regex("""filename="([^"]*)"""").find(headerText)?.groupValues?.get(1)
+
+                val isFile = !filename.isNullOrBlank()
+                val tmpFile = if (isFile) File.createTempFile("wifi_up_", ".part", tempDir) else null
+                val fieldOut = if (!isFile) ByteArrayOutputStream() else null
+                val fileOut = if (tmpFile != null) FileOutputStream(tmpFile) else null
+                val dest: OutputStream = fileOut ?: fieldOut!!
+
+                try {
+                    while (true) {
+                        val nextDelim = indexOfInBuf(delimBytes, pos)
+                        if (nextDelim >= 0) {
+                            if (nextDelim > pos) dest.write(buf, pos, nextDelim - pos)
+                            pos = nextDelim + 2 // leave "--$boundary" at pos
+                            break
+                        }
+                        val safeFlush = (len - pos) - delimBytes.size
+                        if (safeFlush > 0) {
+                            dest.write(buf, pos, safeFlush)
+                            pos += safeFlush
+                        }
+                        if (compactAndFill() == 0) {
+                            val rem = len - pos
+                            if (rem > 0) {
+                                dest.write(buf, pos, rem)
+                                pos = len
+                            }
+                            break
+                        }
+                    }
+                } finally {
+                    runCatching { dest.close() }
+                }
+
+                if (tmpFile != null) {
+                    if (tmpFile.length() > 0L) files += filename!! to tmpFile
+                    else runCatching { tmpFile.delete() }
+                } else if (name.isNotEmpty() && fieldOut != null) {
+                    fields[name] = fieldOut.toString("UTF-8")
+                }
+
+                // Advance past "--$boundary" for next iteration
+                if (len - pos < boundBytes.size) compactAndFill()
+                if (pos + boundBytes.size <= len && indexOfInBuf(boundBytes, pos) == pos) {
+                    pos += boundBytes.size
+                } else {
+                    break
+                }
+            }
+
+            return ParsedMultipart(fields, files)
+        }
+    }
 }
