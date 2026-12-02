@@ -125,3 +125,58 @@ class UpdatePickTest {
         assertEquals(0.10f, merged[1].left, 0.001f)
     }
 }
+
+class LibraryUriAndKeyTest {
+    @Test fun detectsTransientExternalContentUris() {
+        val pkg = "com.aly.sahlpdf"
+        assertEquals(true, Library.needsLocalCopy("content", "com.whatsapp.provider.media", pkg, false))
+        assertEquals(true, Library.needsLocalCopy("content", "com.google.android.gm.sapi", pkg, false))
+        assertEquals(false, Library.needsLocalCopy("content", "com.android.externalstorage.documents", pkg, true))
+        assertEquals(false, Library.needsLocalCopy("content", "media", pkg, false))
+        assertEquals(false, Library.needsLocalCopy("content", "$pkg.scanprovider", pkg, false))
+        assertEquals(false, Library.needsLocalCopy("file", null, pkg, false))
+    }
+
+    @Test fun sanitizesPdfFileNames() {
+        assertEquals("Report.pdf", Library.sanitizePdfFileName("Report.pdf"))
+        assertEquals("كتاب_مهم.pdf", Library.sanitizePdfFileName("كتاب/مهم"))
+        assertEquals("doc_1.pdf", Library.sanitizePdfFileName("../../doc:1.pdf"))
+        assertEquals("document.pdf", Library.sanitizePdfFileName("   "))
+    }
+
+    @Test fun resolveKeyPreservesBookmarksAndPreventsDuplicates() {
+        val existing = listOf(
+            Book("Book.pdf|1000", "content://media/1", "Book.pdf", 1000L, 10, 4, 100L),
+            Book("NoSize", "content://wa/abc", "NoSize.pdf", -1L, 5, 2, 200L),
+        )
+        // 1. Reuses hintKey even if file size changed after an in-place edit
+        assertEquals(
+            "Book.pdf|1000",
+            Library.resolveKey(existing, "Book.pdf|1000", "content://media/1", "Book.pdf", 1234L),
+        )
+        // 2. Reuses existing key when URI matches and size changed
+        assertEquals(
+            "Book.pdf|1000",
+            Library.resolveKey(existing, null, "content://media/1", "Book.pdf", 1234L),
+        )
+        // 3. Reuses existing key when opened from another URI with matching normalized name + size
+        assertEquals(
+            "Book.pdf|1000",
+            Library.resolveKey(existing, null, "content://other/99", "Book", 1000L),
+        )
+        // 4. Reuses existing key when previous entry had unknown size (-1)
+        assertEquals(
+            "NoSize",
+            Library.resolveKey(existing, null, "content://wa/abc", "NoSize.pdf", 5000L),
+        )
+        // 5. Prefers entry with saved metadata if duplicates already exist for the same URI
+        val dupes = listOf(
+            Book("Book.pdf|1200", "content://media/1", "Book.pdf", 1200L, 10, 0, 300L),
+            Book("Book.pdf|1000", "content://media/1", "Book.pdf", 1000L, 10, 4, 100L),
+        )
+        assertEquals(
+            "Book.pdf|1000",
+            Library.resolveKey(dupes, null, "content://media/1", "Book.pdf", 1300L) { it == "Book.pdf|1000" },
+        )
+    }
+}

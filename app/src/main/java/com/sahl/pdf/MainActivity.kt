@@ -542,10 +542,31 @@ class MainActivity : Activity() {
         openUri(uri)
     }
 
-    private fun openRow(r: Row) = openUri(r.uri)
+    private fun openRow(r: Row) = openUri(r.uri, r.book)
 
-    private fun openUri(uri: Uri) {
-        startActivity(Intent(this, ReaderActivity::class.java).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    private fun openUri(uri: Uri, book: Book? = null) {
+        val i = Intent(this, ReaderActivity::class.java).setData(uri)
+        if (uri.scheme == "content") i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (book != null) i.putExtra(ReaderActivity.EXTRA_BOOK_KEY, book.key)
+        try {
+            startActivity(i)
+        } catch (_: SecurityException) {
+            if (book != null) {
+                AlertDialog.Builder(this)
+                    .setTitle(book.name.ifBlank { getString(R.string.app_name) })
+                    .setMessage(R.string.file_gone)
+                    .setPositiveButton(R.string.remove_recent) { _, _ ->
+                        Library.remove(this, book.key)
+                        refresh()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                Toast.makeText(this, R.string.file_gone, Toast.LENGTH_LONG).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun rowMenu(r: Row) {
