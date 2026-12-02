@@ -139,7 +139,8 @@ class LibraryUriAndKeyTest {
 
     @Test fun sanitizesPdfFileNames() {
         assertEquals("Report.pdf", Library.sanitizePdfFileName("Report.pdf"))
-        assertEquals("كتاب_مهم.pdf", Library.sanitizePdfFileName("كتاب/مهم"))
+        assertEquals("مهم.pdf", Library.sanitizePdfFileName("كتاب/مهم"))
+        assertEquals("كتاب_مهم.pdf", Library.sanitizePdfFileName("كتاب:مهم"))
         assertEquals("doc_1.pdf", Library.sanitizePdfFileName("../../doc:1.pdf"))
         assertEquals("document.pdf", Library.sanitizePdfFileName("   "))
     }
