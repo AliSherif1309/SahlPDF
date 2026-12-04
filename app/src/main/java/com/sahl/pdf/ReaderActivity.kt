@@ -9,6 +9,8 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.Editable
@@ -39,10 +41,14 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import io.legere.pdfiumandroid.PdfPasswordException
+import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
@@ -67,6 +73,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private lateinit var progress: ProgressBar
 
     private var doc: PdfDoc? = null
+    @Volatile private var bgDoc: PdfDoc? = null
+    private val docClosedLatch = CountDownLatch(1)
     private lateinit var uri: Uri
     private var name = ""
     private var size = -1L
@@ -75,6 +83,29 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private var docPassword: String? = null
     private var embeddedAnnotations: List<EmbeddedAnnotation> = emptyList()
     private var pendingEmbeddedEdit: ((java.io.OutputStream) -> Boolean)? = null
+    private val formEditState = FormEditState()
+    private val formFlushHandler = Handler(Looper.getMainLooper())
+    private val formFlushRunnable = Runnable { flushFormEditsNow() }
+    private val formSaveExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sahl-form-save").apply { isDaemon = true }
+    }
+    private val flushCompleteCallbacks = ArrayList<() -> Unit>()
+    private var flushBlockingSpinner = false
+    private var uriReadOnly = false
+    private var readOnlySavePromptDismissed = false
+    private var pendingFormSaveAs = false
+    private var pendingFormTmpFile: File? = null
+    private var pendingFormTmpBatch: FormEditState.FlushBatch? = null
+    private var activityResumed = false
+    private var closeRequested = false
+
+    private sealed class FormSwapResult {
+        class Saved(val doc: PdfDoc, val newSize: Long) : FormSwapResult()
+        class SavedAfterQuit(val newSize: Long) : FormSwapResult()
+        class ReadOnly(val doc: PdfDoc?, val tmpFile: File) : FormSwapResult()
+        class Error(val doc: PdfDoc?, val tmpFile: File?) : FormSwapResult()
+    }
+
     private val backStack = ArrayDeque<Int>()
     private val forwardStack = ArrayDeque<Int>()
     private var seekStartPage = -1
@@ -131,6 +162,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         if (::pdfView.isInitialized) applyPrefs()
     }
 
@@ -229,7 +261,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(4), 0)
         }
-        topBar.addView(icon(R.drawable.ic_back, R.string.app_name) { finish() })
+        topBar.addView(icon(R.drawable.ic_back, R.string.app_name) { requestClose() })
         titleView = TextView(this).apply {
             text = name.removeSuffix(".pdf").removeSuffix(".PDF")
             setTextColor(Color.WHITE)
@@ -582,7 +614,12 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun open(password: String?) {
         docPassword = password
         progress.visibility = View.VISIBLE
-        renderer.call({ PdfDoc.open(this, uri, password) }) { r ->
+        renderer.call({
+            val old = bgDoc
+            bgDoc = null
+            old?.close()
+            PdfDoc.open(this, uri, password).also { bgDoc = it }
+        }) { r ->
             progress.visibility = View.GONE
             r.onSuccess { d -> onOpened(d) }
             r.onFailure { e ->
@@ -637,16 +674,19 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val targetUri = uri
         val pwd = docPassword
         Thread {
-            val loaded = try { EmbeddedAnnotations.load(this, targetUri, pwd) } catch (_: Throwable) { emptyList() }
-            val fields = try { EmbeddedAnnotations.loadFormFields(this, targetUri, pwd) } catch (_: Throwable) { emptyList() }
+            val all = try { EmbeddedAnnotations.loadAll(this, targetUri, pwd) } catch (_: Throwable) {
+                LoadedEmbedded(emptyList(), emptyList())
+            }
+            val loaded = all.annotations
+            val fields = all.formFields
             val textSubtypes = setOf("Highlight", "Underline", "StrikeOut", "Squiggly")
             val needSnippet = loaded.withIndex().filter { (_, ea) -> ea.contents.isBlank() && ea.subtype in textSubtypes }.take(250)
-            val d = doc
-            if (d != null && needSnippet.isNotEmpty()) {
+            if (doc != null && needSnippet.isNotEmpty()) {
                 renderer.call({
+                    val cur = bgDoc ?: return@call loaded
                     loaded.mapIndexed { idx, ea ->
                         if (ea.contents.isBlank() && ea.subtype in textSubtypes && needSnippet.any { it.index == idx }) {
-                            val snip = d.textInRect(ea.page, ea.bounds)
+                            val snip = cur.textInRect(ea.page, ea.bounds)
                             if (snip.isNotBlank()) ea.copy(snippet = snip) else ea
                         } else ea
                     }
@@ -655,7 +695,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     if (!isFinishing && uri == targetUri) {
                         embeddedAnnotations = enriched
                         pdfView.setEmbeddedAnnotations(enriched)
-                        pdfView.setFormFields(fields)
+                        formEditState.loadFromDisk(fields)
+                        pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
                     }
                 }
             } else {
@@ -663,7 +704,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     if (isFinishing || uri != targetUri) return@runOnUiThread
                     embeddedAnnotations = loaded
                     pdfView.setEmbeddedAnnotations(loaded)
-                    pdfView.setFormFields(fields)
+                    formEditState.loadFromDisk(fields)
+                    pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
                 }
             }
         }.start()
@@ -908,23 +950,29 @@ class ReaderActivity : Activity(), PdfView.Listener {
         addRow(R.string.reflow_mode) { openReflowMode() }
         addRow(R.string.read_aloud) { startReadAloud() }
         addRow(R.string.signature_pad) { showSignaturePicker() }
-        addRow(R.string.save_annotated) { startExportAnnotated() }
+        addRow(R.string.save_annotated) { withFormEditsFlushed { startExportAnnotated() } }
         addRow(R.string.organize_pages) {
-            startSafely(Intent(this, OrganizePagesActivity::class.java)
-                .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .putExtra(OrganizePagesActivity.EXTRA_NAME, name)
-                .putExtra(OrganizePagesActivity.EXTRA_PASSWORD, docPassword))
+            withFormEditsFlushed {
+                startSafely(Intent(this, OrganizePagesActivity::class.java)
+                    .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .putExtra(OrganizePagesActivity.EXTRA_NAME, name)
+                    .putExtra(OrganizePagesActivity.EXTRA_PASSWORD, docPassword))
+            }
         }
-        addRow(R.string.protect_pdf) { startProtectPdf() }
-        addRow(R.string.unlock_pdf) { startUnlockPdf() }
+        addRow(R.string.protect_pdf) { withFormEditsFlushed { startProtectPdf() } }
+        addRow(R.string.unlock_pdf) { withFormEditsFlushed { startUnlockPdf() } }
         if (uri.scheme == "content") {
             addRow(R.string.share) {
-                startSafely(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/pdf")
-                    .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.share)))
+                withFormEditsFlushed {
+                    startSafely(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/pdf")
+                        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.share)))
+                }
             }
             addRow(R.string.open_with) {
-                startSafely(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.open_with)))
+                withFormEditsFlushed {
+                    startSafely(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.open_with)))
+                }
             }
         }
         addRow(R.string.settings_title) { startActivity(Intent(this, SettingsActivity::class.java)) }
@@ -961,6 +1009,10 @@ class ReaderActivity : Activity(), PdfView.Listener {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 45 && pendingFormSaveAs) {
+            handleFormSaveAsResult(resultCode, data)
+            return
+        }
         if (resultCode != RESULT_OK) return
         val outUri = data?.data ?: return
         if (requestCode == 45) {
@@ -1403,15 +1455,19 @@ class ReaderActivity : Activity(), PdfView.Listener {
             dlg.dismiss()
             showNoteEditor(R.string.edit_note, "", entry.contents) { html ->
                 val plain = NoteFormat.decode(html).toString().trim()
-                applyEmbeddedEdit { os ->
-                    EmbeddedAnnotations.updateContents(this, uri, docPassword, entry.page, entry.indexOnPage, plain, os)
+                withFormEditsFlushed {
+                    applyEmbeddedEdit { os ->
+                        EmbeddedAnnotations.updateContents(this, uri, docPassword, entry.page, entry.indexOnPage, plain, os)
+                    }
                 }
             }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         actions.addView(btn(R.string.delete, Color.parseColor("#B83B3B"), Color.WHITE) {
             dlg.dismiss()
-            applyEmbeddedEdit { os ->
-                EmbeddedAnnotations.deleteAnnotation(this, uri, docPassword, entry.page, entry.indexOnPage, os)
+            withFormEditsFlushed {
+                applyEmbeddedEdit { os ->
+                    EmbeddedAnnotations.deleteAnnotation(this, uri, docPassword, entry.page, entry.indexOnPage, os)
+                }
             }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         actions.addView(btn(android.R.string.ok, pal.accent, Color.WHITE) { dlg.dismiss() })
@@ -1464,12 +1520,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private fun reopenAtCurrentPage() {
         val curPage = pdfView.page
-        val old = doc
         doc = null
         progress.visibility = View.VISIBLE
+        renderer.clearWaiting()
         renderer.call({
+            val old = bgDoc
+            bgDoc = null
             old?.close()
-            PdfDoc.open(this, uri, docPassword)
+            PdfDoc.open(this, uri, docPassword).also { bgDoc = it }
         }) { r ->
             progress.visibility = View.GONE
             r.onSuccess { d ->
@@ -2241,14 +2299,16 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onFormFieldTap(field: FormField) {
         if (field.kind == "checkbox") {
-            applyEmbeddedEdit { os ->
-                EmbeddedAnnotations.fillFormField(this, uri, docPassword, field.fieldName, null, !field.checked, os)
+            if (formEditState.toggleCheckbox(field.fieldName) != null) {
+                pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
+                scheduleFormFlush(immediate = false)
             }
             return
         }
+        val current = formEditState.fields.firstOrNull { it.fieldName == field.fieldName } ?: field
         val pal = Palette(this)
         val input = EditText(this).apply {
-            setText(field.value)
+            setText(current.value)
             setTextColor(pal.text)
             setHintTextColor(pal.sub)
             setSelection(text.length)
@@ -2259,12 +2319,385 @@ class ReaderActivity : Activity(), PdfView.Listener {
             .setView(box)
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val v = input.text.toString()
-                applyEmbeddedEdit { os ->
-                    EmbeddedAnnotations.fillFormField(this, uri, docPassword, field.fieldName, v, null, os)
+                if (formEditState.recordEdit(field.fieldName, FormFieldEdit(textValue = v))) {
+                    pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
+                    scheduleFormFlush(immediate = false)
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    private fun scheduleFormFlush(immediate: Boolean) {
+        formFlushHandler.removeCallbacks(formFlushRunnable)
+        if (!formEditState.hasPendingEdits()) {
+            if (!formEditState.isFlushInFlight) drainFlushCallbacks()
+            return
+        }
+        if (uriReadOnly && readOnlySavePromptDismissed) {
+            if (!formEditState.isFlushInFlight) drainFlushCallbacks()
+            return
+        }
+        if (immediate) {
+            flushFormEditsNow()
+        } else {
+            formFlushHandler.postDelayed(formFlushRunnable, FORM_SAVE_DEBOUNCE_MS)
+        }
+    }
+
+    private fun flushFormEditsNow() {
+        if (pendingFormSaveAs) return
+        val batch = formEditState.beginFlush()
+        if (batch == null) {
+            if (!formEditState.hasPendingOrInFlight()) drainFlushCallbacks()
+            return
+        }
+        val appCtx = applicationContext
+        val targetUri = uri
+        val pwd = docPassword
+        val knownSizes = doc?.sizes
+        val docKey = key
+        val tmp = File(appCtx.cacheDir, "form_${System.nanoTime()}.pdf")
+
+        formSaveExecutor.execute {
+            val wroteTmp = try {
+                FileOutputStream(tmp).use { os ->
+                    EmbeddedAnnotations.fillFormFields(appCtx, targetUri, pwd, batch.edits, os)
+                } && tmp.exists() && tmp.length() > 0L
+            } catch (_: Throwable) {
+                false
+            }
+
+            if (!wroteTmp) {
+                tmp.delete()
+                formFlushHandler.post {
+                    if (isDestroyed) return@post
+                    formEditState.completeFlushFailure(batch)
+                    if (flushBlockingSpinner) {
+                        Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                    }
+                    drainFlushCallbacks()
+                }
+                return@execute
+            }
+
+            val posted = renderer.callOrDrop(
+                block = {
+                    renderer.clearWaiting()
+                    val old = bgDoc
+                    bgDoc = null
+                    old?.close()
+
+                    val wroteInPlace = try {
+                        appCtx.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                            tmp.inputStream().use { ins -> ins.copyTo(out) }
+                        } != null
+                    } catch (_: Throwable) {
+                        false
+                    }
+
+                    if (wroteInPlace) {
+                        val newSize = tmp.length()
+                        tmp.delete()
+                        if (renderer.quit) {
+                            if (newSize > 0L) Library.updateBookMeta(appCtx, docKey, newSize = newSize)
+                            FormSwapResult.SavedAfterQuit(newSize)
+                        } else {
+                            val reopened = try {
+                                PdfDoc.open(appCtx, targetUri, pwd, knownSizes).also { bgDoc = it }
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (reopened != null) {
+                                FormSwapResult.Saved(reopened, newSize)
+                            } else {
+                                FormSwapResult.Error(null, null)
+                            }
+                        }
+                    } else {
+                        if (renderer.quit) {
+                            tmp.delete()
+                            FormSwapResult.Error(null, null)
+                        } else {
+                            val reopened = runCatching {
+                                PdfDoc.open(appCtx, targetUri, pwd, knownSizes)
+                            }.getOrNull().also { bgDoc = it }
+                            FormSwapResult.ReadOnly(reopened, tmp)
+                        }
+                    }
+                },
+                onDropped = { res ->
+                    when (val swap = res.getOrNull()) {
+                        is FormSwapResult.ReadOnly -> swap.tmpFile.delete()
+                        is FormSwapResult.Error -> swap.tmpFile?.delete()
+                        null -> tmp.delete()
+                        else -> Unit
+                    }
+                },
+            ) { r ->
+                handleFormSwapResult(batch, r)
+            }
+
+            if (!posted) {
+                try {
+                    docClosedLatch.await(3, TimeUnit.SECONDS)
+                    val wroteInPlace = try {
+                        appCtx.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                            tmp.inputStream().use { ins -> ins.copyTo(out) }
+                        } != null
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (wroteInPlace) {
+                        val newSize = tmp.length()
+                        if (newSize > 0L) Library.updateBookMeta(appCtx, docKey, newSize = newSize)
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun handleFormSwapResult(batch: FormEditState.FlushBatch, res: Result<FormSwapResult>) {
+        if (isDestroyed) {
+            when (val swap = res.getOrNull()) {
+                is FormSwapResult.ReadOnly -> swap.tmpFile.delete()
+                is FormSwapResult.Error -> swap.tmpFile?.delete()
+                else -> Unit
+            }
+            return
+        }
+        when (val r = res.getOrNull()) {
+            is FormSwapResult.Saved -> {
+                doc = r.doc
+                if (r.newSize > 0L) {
+                    size = r.newSize
+                    Library.updateBookMeta(this, key, newSize = r.newSize)
+                }
+                formEditState.completeFlushSuccess(batch)
+                pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
+                pdfView.replaceDocumentPreservingViewport(r.doc, batch.dirtyPages, batch.fieldsByPage)
+                if (formEditState.hasPendingEdits() && !uriReadOnly) {
+                    if (flushCompleteCallbacks.isNotEmpty() || !activityResumed || flushBlockingSpinner) {
+                        flushFormEditsNow()
+                    } else {
+                        scheduleFormFlush(immediate = false)
+                    }
+                } else {
+                    drainFlushCallbacks()
+                }
+            }
+            is FormSwapResult.SavedAfterQuit -> {
+                formEditState.completeFlushSuccess(batch)
+                drainFlushCallbacks()
+            }
+            is FormSwapResult.ReadOnly -> {
+                if (r.doc != null) {
+                    doc = r.doc
+                    pdfView.replaceDocumentPreservingViewport(r.doc, emptySet(), emptyMap())
+                }
+                formEditState.completeFlushFailure(batch)
+                uriReadOnly = true
+                if (!readOnlySavePromptDismissed && activityResumed && !isFinishing) {
+                    pendingFormTmpFile?.delete()
+                    pendingFormTmpFile = r.tmpFile
+                    pendingFormTmpBatch = batch
+                    pendingFormSaveAs = true
+                    if (flushBlockingSpinner) progress.visibility = View.GONE
+                    val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
+                    val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/pdf")
+                        .putExtra(Intent.EXTRA_TITLE, "$base-edited.pdf")
+                    try {
+                        startActivityForResult(i, 45)
+                    } catch (_: Exception) {
+                        pendingFormSaveAs = false
+                        pendingFormTmpFile?.delete()
+                        pendingFormTmpFile = null
+                        pendingFormTmpBatch = null
+                        readOnlySavePromptDismissed = true
+                        Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                        drainFlushCallbacks()
+                    }
+                } else {
+                    r.tmpFile.delete()
+                    drainFlushCallbacks()
+                }
+            }
+            is FormSwapResult.Error, null -> {
+                if (r is FormSwapResult.Error) {
+                    if (r.doc != null) {
+                        doc = r.doc
+                        pdfView.replaceDocumentPreservingViewport(r.doc, emptySet(), emptyMap())
+                    }
+                    r.tmpFile?.delete()
+                }
+                formEditState.completeFlushFailure(batch)
+                if (flushBlockingSpinner) {
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+                drainFlushCallbacks()
+            }
+        }
+    }
+
+    private fun handleFormSaveAsResult(resultCode: Int, data: Intent?) {
+        pendingFormSaveAs = false
+        val tmpFile = pendingFormTmpFile
+        val tmpBatch = pendingFormTmpBatch
+        pendingFormTmpFile = null
+        pendingFormTmpBatch = null
+        val outUri = if (resultCode == RESULT_OK) data?.data else null
+        if (outUri == null) {
+            tmpFile?.delete()
+            readOnlySavePromptDismissed = true
+            drainFlushCallbacks()
+            return
+        }
+
+        val grantFlags = data?.flags ?: 0
+        val rwMask = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        if (grantFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) {
+            try {
+                contentResolver.takePersistableUriPermission(outUri, grantFlags and rwMask)
+            } catch (_: Exception) {
+                try {
+                    contentResolver.takePersistableUriPermission(outUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) { }
+            }
+        }
+        val persistedRw = try {
+            contentResolver.persistedUriPermissions.any { it.uri == outUri && it.isReadPermission }
+        } catch (_: Exception) { false }
+
+        val batch = formEditState.beginFlush()
+        if (batch == null) {
+            tmpFile?.delete()
+            drainFlushCallbacks()
+            return
+        }
+
+        flushBlockingSpinner = true
+        progress.visibility = View.VISIBLE
+        val appCtx = applicationContext
+        val srcUri = uri
+        val pwd = docPassword
+        val knownSizes = doc?.sizes
+        val docKey = key
+
+        formSaveExecutor.execute {
+            val canReuse = tmpFile != null && tmpBatch != null && tmpBatch.edits == batch.edits &&
+                tmpFile.exists() && tmpFile.length() > 0L
+            val wrote = if (canReuse) {
+                val ok = try {
+                    appCtx.contentResolver.openOutputStream(outUri)?.use { out ->
+                        tmpFile!!.inputStream().use { ins -> ins.copyTo(out) }
+                    } != null
+                } catch (_: Throwable) { false }
+                tmpFile?.delete()
+                ok
+            } else {
+                tmpFile?.delete()
+                try {
+                    appCtx.contentResolver.openOutputStream(outUri)?.use { out ->
+                        EmbeddedAnnotations.fillFormFields(appCtx, srcUri, pwd, batch.edits, out)
+                    } ?: false
+                } catch (_: Throwable) { false }
+            }
+
+            if (!wrote) {
+                formFlushHandler.post {
+                    if (isDestroyed) return@post
+                    formEditState.completeFlushFailure(batch)
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                    drainFlushCallbacks()
+                }
+                return@execute
+            }
+
+            val posted = renderer.callOrDrop(
+                block = {
+                    renderer.clearWaiting()
+                    val old = bgDoc
+                    bgDoc = null
+                    old?.close()
+                    if (renderer.quit) null
+                    else PdfDoc.open(appCtx, outUri, pwd, knownSizes).also { bgDoc = it }
+                },
+                onDropped = { },
+            ) { res ->
+                if (isDestroyed) return@callOrDrop
+                val newDoc = res.getOrNull()
+                if (newDoc != null) {
+                    doc = newDoc
+                    uri = outUri
+                    hasPersistableAccess = persistedRw
+                    uriReadOnly = false
+                    readOnlySavePromptDismissed = false
+                    val (newName, newSize) = Library.describe(this, outUri)
+                    if (newName.isNotBlank()) {
+                        name = newName
+                        titleView.text = name.removeSuffix(".pdf").removeSuffix(".PDF")
+                    }
+                    if (newSize > 0L) size = newSize
+                    Library.updateBookMeta(this, docKey, newUri = outUri.toString(), newSize = newSize)
+                    formEditState.completeFlushSuccess(batch)
+                    pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
+                    pdfView.replaceDocumentPreservingViewport(newDoc, batch.dirtyPages, batch.fieldsByPage)
+                    Toast.makeText(this, R.string.saved_pdf, Toast.LENGTH_SHORT).show()
+                    if (formEditState.hasPendingEdits()) {
+                        flushFormEditsNow()
+                    } else {
+                        drainFlushCallbacks()
+                    }
+                } else {
+                    formEditState.completeFlushFailure(batch)
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                    drainFlushCallbacks()
+                }
+            }
+            if (!posted) {
+                val (_, newSize) = Library.describe(appCtx, outUri)
+                Library.updateBookMeta(appCtx, docKey, newUri = outUri.toString(), newSize = newSize)
+            }
+        }
+    }
+
+    private fun withFormEditsFlushed(showSpinner: Boolean = true, action: () -> Unit) {
+        if (!formEditState.hasPendingOrInFlight() ||
+            (uriReadOnly && readOnlySavePromptDismissed && !formEditState.isFlushInFlight)
+        ) {
+            action()
+            return
+        }
+        flushCompleteCallbacks.add(action)
+        if (showSpinner) {
+            flushBlockingSpinner = true
+            progress.visibility = View.VISIBLE
+        }
+        scheduleFormFlush(immediate = true)
+    }
+
+    private fun drainFlushCallbacks() {
+        if (flushBlockingSpinner) {
+            flushBlockingSpinner = false
+            progress.visibility = View.GONE
+        }
+        if (flushCompleteCallbacks.isEmpty()) return
+        val callbacks = ArrayList(flushCompleteCallbacks)
+        flushCompleteCallbacks.clear()
+        for (cb in callbacks) cb()
+    }
+
+    private fun requestClose() {
+        if (closeRequested) return
+        closeRequested = true
+        withFormEditsFlushed(showSpinner = true) {
+            finish()
+        }
     }
 
     // ---- Text Reflow Mode --------------------------------------------------------------
@@ -2591,35 +3024,53 @@ class ReaderActivity : Activity(), PdfView.Listener {
         return super.onKeyDown(keyCode, event)
     }
 
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
         if (reflowOpen) { closeReflowMode(); return }
         if (::annotateBar.isInitialized && annotateBar.visibility == View.VISIBLE) { toggleAnnotateBar(forceClose = true); return }
         if (searchOpen) { closeSearch(); return }
         if (!barsShown && Ui.isTv(this)) { setBars(true); return }
-        @Suppress("DEPRECATION")
-        super.onBackPressed()
+        requestClose()
     }
 
     // ---- lifecycle ---------------------------------------------------------------------
 
     override fun onPause() {
+        activityResumed = false
         super.onPause()
-        val d = doc ?: return
-        Library.setPage(this, key, pdfView.page, d.pageCount)
+        val d = doc
+        if (d != null) {
+            Library.setPage(this, key, pdfView.page, d.pageCount)
+        }
+        if (!isFinishing && formEditState.hasPendingEdits() && !uriReadOnly) {
+            scheduleFormFlush(immediate = true)
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        formFlushHandler.removeCallbacks(formFlushRunnable)
+        pendingFormTmpFile?.delete()
+        pendingFormTmpFile = null
+        pendingFormTmpBatch = null
         stopReadAloud()
         runCatching { tts?.shutdown() }
         tts = null
         if (::pdfView.isInitialized) pdfView.release()
-        val d = doc
         doc = null
-        renderer.shutdown { d?.close() }
+        renderer.shutdown {
+            try {
+                bgDoc?.close()
+                bgDoc = null
+            } finally {
+                docClosedLatch.countDown()
+            }
+        }
+        formSaveExecutor.shutdown()
     }
 
     companion object {
         const val EXTRA_BOOK_KEY = "book_key"
+        private const val FORM_SAVE_DEBOUNCE_MS = 1500L
     }
 }

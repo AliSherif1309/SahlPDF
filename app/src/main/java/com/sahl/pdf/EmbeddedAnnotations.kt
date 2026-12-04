@@ -50,6 +50,12 @@ data class FormField(
     val bounds: NormRect,
 )
 
+/** Combined result of embedded annotations and AcroForm fields from a single PDF parse. */
+data class LoadedEmbedded(
+    val annotations: List<EmbeddedAnnotation>,
+    val formFields: List<FormField>,
+)
+
 /**
  * Reads, updates, and deletes native embedded PDF annotations using Apache PDFBox-Android.
  */
@@ -138,38 +144,63 @@ object EmbeddedAnnotations {
         return PDColor(floatArrayOf(r, g, b), PDDeviceRGB.INSTANCE)
     }
 
-    /** Loads all interactive/commented native PDF annotations from [uri]. */
-    fun load(c: Context, uri: Uri, password: String? = null): List<EmbeddedAnnotation> {
+    /** Loads all interactive/commented native PDF annotations and AcroForm fields in a single pass. */
+    fun loadAll(c: Context, uri: Uri, password: String? = null): LoadedEmbedded {
         ensureInit(c)
-        val out = ArrayList<EmbeddedAnnotation>()
-        val stream = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null } ?: return out
+        val stream = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null }
+            ?: return LoadedEmbedded(emptyList(), emptyList())
         stream.use { ins ->
             val doc = try {
                 if (password.isNullOrEmpty()) PDDocument.load(ins, MemoryUsageSetting.setupTempFileOnly())
                 else PDDocument.load(ins, password, MemoryUsageSetting.setupTempFileOnly())
             } catch (_: Throwable) {
-                return out
+                return LoadedEmbedded(emptyList(), emptyList())
             }
             doc.use { pd ->
-                for (pageIdx in 0 until pd.numberOfPages) {
-                    val page = pd.getPage(pageIdx)
-                    val box = page.cropBox ?: page.mediaBox ?: continue
-                    val rot = page.rotation
-                    val annots = try { page.annotations } catch (_: Throwable) { emptyList() }
-                    for ((idx, a) in annots.withIndex()) {
-                        val sub = a.subtype ?: continue
-                        if (sub == "Link" || sub == "Widget" || sub == "Popup") continue
-                        val contents = a.contents?.trim().orEmpty()
-                        val author = (a as? PDAnnotationMarkup)?.titlePopup?.trim().orEmpty()
-                        val rect = a.rectangle ?: continue
-                        val norm = toNormRect(
-                            rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY,
-                            box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY,
-                            rot,
-                        )
-                        out += EmbeddedAnnotation(pageIdx, idx, sub, contents, author, norm)
-                    }
-                }
+                return LoadedEmbedded(
+                    annotations = extractAnnotations(pd),
+                    formFields = extractFormFields(pd),
+                )
+            }
+        }
+    }
+
+    /** Loads all interactive/commented native PDF annotations from [uri]. */
+    fun load(c: Context, uri: Uri, password: String? = null): List<EmbeddedAnnotation> {
+        ensureInit(c)
+        val stream = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null } ?: return emptyList()
+        stream.use { ins ->
+            val doc = try {
+                if (password.isNullOrEmpty()) PDDocument.load(ins, MemoryUsageSetting.setupTempFileOnly())
+                else PDDocument.load(ins, password, MemoryUsageSetting.setupTempFileOnly())
+            } catch (_: Throwable) {
+                return emptyList()
+            }
+            doc.use { pd ->
+                return extractAnnotations(pd)
+            }
+        }
+    }
+
+    private fun extractAnnotations(pd: PDDocument): List<EmbeddedAnnotation> {
+        val out = ArrayList<EmbeddedAnnotation>()
+        for (pageIdx in 0 until pd.numberOfPages) {
+            val page = pd.getPage(pageIdx)
+            val box = page.cropBox ?: page.mediaBox ?: continue
+            val rot = page.rotation
+            val annots = try { page.annotations } catch (_: Throwable) { emptyList() }
+            for ((idx, a) in annots.withIndex()) {
+                val sub = a.subtype ?: continue
+                if (sub == "Link" || sub == "Widget" || sub == "Popup") continue
+                val contents = a.contents?.trim().orEmpty()
+                val author = (a as? PDAnnotationMarkup)?.titlePopup?.trim().orEmpty()
+                val rect = a.rectangle ?: continue
+                val norm = toNormRect(
+                    rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY,
+                    box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY,
+                    rot,
+                )
+                out += EmbeddedAnnotation(pageIdx, idx, sub, contents, author, norm)
             }
         }
         return out
@@ -433,46 +464,90 @@ object EmbeddedAnnotations {
     /** Loads AcroForm text fields and checkboxes from [uri]. */
     fun loadFormFields(c: Context, uri: Uri, password: String? = null): List<FormField> {
         ensureInit(c)
-        val out = ArrayList<FormField>()
-        val ins = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null } ?: return out
+        val ins = try { c.contentResolver.openInputStream(uri) } catch (_: Throwable) { null } ?: return emptyList()
         ins.use { stream ->
             val doc = try {
                 if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
                 else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
             } catch (_: Throwable) {
-                return out
+                return emptyList()
             }
             doc.use { pd ->
-                val acroForm = pd.documentCatalog?.acroForm ?: return out
-                val pageMap = HashMap<com.tom_roush.pdfbox.cos.COSDictionary, Int>()
-                for (i in 0 until pd.numberOfPages) {
-                    pageMap[pd.getPage(i).cosObject] = i
-                }
-                for (field in acroForm.fieldTree) {
-                    val kind = when (field) {
-                        is PDTextField -> "text"
-                        is PDCheckBox -> "checkbox"
-                        else -> continue
-                    }
-                    val fullName = field.fullyQualifiedName ?: continue
-                    val value = (field as? PDTextField)?.value.orEmpty()
-                    val checked = (field as? PDCheckBox)?.isChecked ?: false
-                    for (w in field.widgets) {
-                        val wPage = w.page ?: continue
-                        val pageIdx = pageMap[wPage.cosObject] ?: continue
-                        val box = wPage.cropBox ?: wPage.mediaBox ?: continue
-                        val rect = w.rectangle ?: continue
-                        val norm = toNormRect(
-                            rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY,
-                            box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY,
-                            wPage.rotation,
-                        )
-                        out += FormField(pageIdx, fullName, kind, value, checked, norm)
-                    }
-                }
+                return extractFormFields(pd)
+            }
+        }
+    }
+
+    private fun extractFormFields(pd: PDDocument): List<FormField> {
+        val out = ArrayList<FormField>()
+        val acroForm = pd.documentCatalog?.acroForm ?: return out
+        val pageMap = HashMap<com.tom_roush.pdfbox.cos.COSDictionary, Int>()
+        for (i in 0 until pd.numberOfPages) {
+            pageMap[pd.getPage(i).cosObject] = i
+        }
+        for (field in acroForm.fieldTree) {
+            val kind = when (field) {
+                is PDTextField -> "text"
+                is PDCheckBox -> "checkbox"
+                else -> continue
+            }
+            val fullName = field.fullyQualifiedName ?: continue
+            val value = (field as? PDTextField)?.value.orEmpty()
+            val checked = (field as? PDCheckBox)?.isChecked ?: false
+            for (w in field.widgets) {
+                val wPage = w.page ?: continue
+                val pageIdx = pageMap[wPage.cosObject] ?: continue
+                val box = wPage.cropBox ?: wPage.mediaBox ?: continue
+                val rect = w.rectangle ?: continue
+                val norm = toNormRect(
+                    rect.lowerLeftX, rect.lowerLeftY, rect.upperRightX, rect.upperRightY,
+                    box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY,
+                    wPage.rotation,
+                )
+                out += FormField(pageIdx, fullName, kind, value, checked, norm)
             }
         }
         return out
+    }
+
+    /** Applies a batch of AcroForm [edits] in a single PDFBox load/save pass and writes to [out]. */
+    fun fillFormFields(
+        c: Context,
+        srcUri: Uri,
+        password: String?,
+        edits: Map<String, FormFieldEdit>,
+        out: OutputStream,
+    ): Boolean {
+        if (edits.isEmpty()) return false
+        ensureInit(c)
+        val ins = c.contentResolver.openInputStream(srcUri) ?: return false
+        ins.use { stream ->
+            val pd = if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
+            else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
+            pd.use { doc ->
+                val acroForm = doc.documentCatalog?.acroForm ?: return false
+                var applied = 0
+                for ((fieldName, edit) in edits) {
+                    val field = acroForm.getField(fieldName) ?: continue
+                    when (field) {
+                        is PDTextField -> {
+                            val v = edit.textValue ?: continue
+                            acroForm.needAppearances = true
+                            field.value = v
+                            applied++
+                        }
+                        is PDCheckBox -> {
+                            val c = edit.checked ?: continue
+                            if (c) field.check() else field.unCheck()
+                            applied++
+                        }
+                    }
+                }
+                if (applied == 0) return false
+                doc.save(out)
+                return true
+            }
+        }
     }
 
     /** Fills a [PDTextField] or [PDCheckBox] named [fieldName] and writes the updated PDF to [out]. */
@@ -484,28 +559,11 @@ object EmbeddedAnnotations {
         textValue: String?,
         checked: Boolean?,
         out: OutputStream,
-    ): Boolean {
-        ensureInit(c)
-        val ins = c.contentResolver.openInputStream(srcUri) ?: return false
-        ins.use { stream ->
-            val pd = if (password.isNullOrEmpty()) PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly())
-            else PDDocument.load(stream, password, MemoryUsageSetting.setupTempFileOnly())
-            pd.use { doc ->
-                val acroForm = doc.documentCatalog?.acroForm ?: return false
-                val field = acroForm.getField(fieldName) ?: return false
-                when (field) {
-                    is PDTextField -> {
-                        acroForm.needAppearances = true
-                        field.value = textValue.orEmpty()
-                    }
-                    is PDCheckBox -> {
-                        if (checked == true) field.check() else field.unCheck()
-                    }
-                    else -> return false
-                }
-                doc.save(out)
-                return true
-            }
-        }
-    }
+    ): Boolean = fillFormFields(
+        c,
+        srcUri,
+        password,
+        mapOf(fieldName to FormFieldEdit(textValue = textValue, checked = checked)),
+        out,
+    )
 }
