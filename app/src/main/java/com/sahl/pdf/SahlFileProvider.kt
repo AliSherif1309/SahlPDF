@@ -42,12 +42,15 @@ class SahlFileProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val file = resolve(uri) ?: return null
         file.parentFile?.mkdirs()
-        val pfdMode = when {
+        var pfdMode = when {
             mode.contains("w") && mode.contains("r") ->
                 ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE
             mode.contains("w") ->
                 ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE
             else -> ParcelFileDescriptor.MODE_READ_ONLY
+        }
+        if (mode.contains("w") && mode.contains("t")) {
+            pfdMode = pfdMode or ParcelFileDescriptor.MODE_TRUNCATE
         }
         return ParcelFileDescriptor.open(file, pfdMode)
     }

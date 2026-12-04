@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.util.LruCache
 import android.view.GestureDetector
@@ -99,6 +100,9 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
             field = v
             cache.evictAll()
             details.clear()
+            staleLowPages.clear()
+            staleDetailPages.clear()
+            pageRenderOverrides.clear()
             relayoutKeepingPage()
         }
 
@@ -112,6 +116,12 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     private var shapes: List<Library.ShapeEntry> = emptyList()
     private var signatures: List<Library.SignaturePlacement> = emptyList()
     private var formFields: List<FormField> = emptyList()
+    private var docGen = 0
+    private val staleLowPages = HashSet<Int>()
+    private val staleDetailPages = HashSet<Int>()
+    private var overriddenFormFields: Set<String> = emptySet()
+    private val pageRenderOverrides = HashMap<Int, Set<String>>()
+    private var consumedCheckboxDownTime = -1L
     var selection: TextSelection? = null; private set
     var toolMode = ToolMode.NONE
     var penColor: Int = 0xFF0E6B4E.toInt()
@@ -170,6 +180,14 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         strokeWidth = 1.5f * dp
     }
     private val formFillPaint = Paint().apply { color = 0x140E6B4E }
+    private val formMaskPaint = Paint().apply { style = Paint.Style.FILL }
+    private val formCheckPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val formTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val formCheckPath = Path()
     private val dst = RectF()
 
     var readingTheme = ReadingTheme.LIGHT
@@ -203,17 +221,61 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
     fun setDocument(d: PdfDoc, startPage: Int) {
         doc = d
+        docGen++
         crops.clear(); cropPending.clear()
         linksCache.clear(); linksPending.clear()
         searchHits = emptyList(); activeHitIndex = -1
         selection = null
         cache.evictAll(); details.clear()
+        staleLowPages.clear(); staleDetailPages.clear(); pageRenderOverrides.clear()
         zoom = 1f; sx = 0f; sy = 0f
         pendingPage = startPage.coerceIn(0, d.pageCount - 1)
         pendingFraction = 0f
         currentPage = -1
         buildLayout()
         if (width > 0 && height > 0) relayout()
+        invalidate()
+    }
+
+    /**
+     * Swaps [doc] to [d] after an in-place PDF edit without resetting zoom, scroll, or clean pages.
+     * Dirty visible pages keep their prior bitmaps and form overrides until fresh bitmaps arrive.
+     */
+    fun replaceDocumentPreservingViewport(
+        d: PdfDoc,
+        dirtyPages: Set<Int>,
+        committedFieldsByPage: Map<Int, Set<String>>,
+    ) {
+        val l = layout
+        if (l == null || l.count != d.pageCount) {
+            setDocument(d, page)
+            return
+        }
+        doc = d
+        docGen++
+        val vis = if (l.width > 0f && width > 0 && height > 0) {
+            l.visible(sx / zoom, sy / zoom, (sx + width) / zoom, (sy + height) / zoom).toSet()
+        } else emptySet()
+
+        for (p in dirtyPages) {
+            if (p in vis && cache.get(p) != null) {
+                staleLowPages.add(p)
+                if (details.containsKey(p)) {
+                    staleDetailPages.add(p)
+                }
+                val committed = committedFieldsByPage[p]
+                if (!committed.isNullOrEmpty()) {
+                    val prev = pageRenderOverrides[p]
+                    pageRenderOverrides[p] = if (prev == null) committed else (prev + committed)
+                }
+            } else {
+                cache.remove(p)
+                details.remove(p)
+                staleLowPages.remove(p)
+                staleDetailPages.remove(p)
+                pageRenderOverrides.remove(p)
+            }
+        }
         invalidate()
     }
 
@@ -243,8 +305,9 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         invalidate()
     }
 
-    fun setFormFields(list: List<FormField>) {
+    fun setFormFields(list: List<FormField>, overriddenNames: Set<String> = emptySet()) {
         formFields = list
+        overriddenFormFields = overriddenNames
         invalidate()
     }
 
@@ -371,8 +434,15 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         if (width <= 0 || height <= 0) return
         l.layout(width.toFloat(), height.toFloat(), flowMode, fitMode, twoPage)
         val newLow = min(width, 1280)
-        if (newLow != lowW) { cache.evictAll(); lowW = newLow }
+        if (newLow != lowW) {
+            cache.evictAll()
+            staleLowPages.clear()
+            pageRenderOverrides.clear()
+            lowW = newLow
+        }
         details.clear()
+        staleDetailPages.clear()
+        pageRenderOverrides.keys.retainAll { it in staleLowPages }
         if (pendingPage >= 0) {
             val p = pendingPage.coerceIn(0, l.count - 1)
             if (flowMode == FlowMode.VERTICAL) {
@@ -445,6 +515,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         val crop = cropFor(pageIdx)
         val cw = max(0.05f, crop.width)
         val ch = max(0.05f, crop.height)
+        val renderOverrides = pageRenderOverrides[pageIdx]
         for (ff in formFields) {
             if (ff.page != pageIdx) continue
             val rl = ((ff.bounds.left - crop.left) / cw).coerceIn(0f, 1f)
@@ -456,8 +527,12 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
             val ft = pageDst.top + rt * pageDst.height()
             val fr = pageDst.left + rr * pageDst.width()
             val fb = pageDst.top + rb * pageDst.height()
-            canvas.drawRect(fl, ft, fr, fb, formFillPaint)
-            canvas.drawRect(fl, ft, fr, fb, formPaint)
+            if (ff.fieldName in overriddenFormFields || (renderOverrides != null && ff.fieldName in renderOverrides)) {
+                drawOverriddenFormField(canvas, ff, fl, ft, fr, fb)
+            } else {
+                canvas.drawRect(fl, ft, fr, fb, formFillPaint)
+                canvas.drawRect(fl, ft, fr, fb, formPaint)
+            }
         }
         overlay.drawPageOverlays(canvas, pageIdx, pageDst, crop, annotations, inks, shapes, night = night, signatures = signatures)
         if (hlDragPage == pageIdx && hlPreviewRects.isNotEmpty()) {
@@ -508,6 +583,50 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         }
     }
 
+    private fun drawOverriddenFormField(
+        canvas: Canvas,
+        ff: FormField,
+        fl: Float,
+        ft: Float,
+        fr: Float,
+        fb: Float,
+    ) {
+        formMaskPaint.color = when (readingTheme) {
+            ReadingTheme.LIGHT -> Color.WHITE
+            ReadingTheme.NIGHT -> Color.rgb(20, 22, 21)
+            ReadingTheme.SEPIA -> Color.rgb(245, 234, 206)
+            ReadingTheme.EMERALD -> Color.rgb(220, 241, 228)
+        }
+        canvas.drawRect(fl, ft, fr, fb, formMaskPaint)
+        canvas.drawRect(fl, ft, fr, fb, formFillPaint)
+        canvas.drawRect(fl, ft, fr, fb, formPaint)
+
+        val ink = if (readingTheme == ReadingTheme.NIGHT) 0xFFE6EBE8.toInt() else 0xFF111C18.toInt()
+        val bw = fr - fl
+        val bh = fb - ft
+        if (ff.kind == "checkbox") {
+            if (ff.checked) {
+                formCheckPaint.color = ink
+                formCheckPaint.strokeWidth = max(1.6f * dp, min(bw, bh) * 0.14f)
+                formCheckPath.reset()
+                formCheckPath.moveTo(fl + bw * 0.20f, ft + bh * 0.53f)
+                formCheckPath.lineTo(fl + bw * 0.42f, ft + bh * 0.75f)
+                formCheckPath.lineTo(fl + bw * 0.80f, ft + bh * 0.27f)
+                canvas.drawPath(formCheckPath, formCheckPaint)
+            }
+        } else if (ff.value.isNotEmpty()) {
+            formTextPaint.color = ink
+            formTextPaint.textSize = (bh * 0.68f).coerceIn(8f * dp, 24f * dp)
+            val fm = formTextPaint.fontMetrics
+            val ty = (ft + fb) / 2f - (fm.ascent + fm.descent) / 2f
+            val tx = fl + max(2f * dp, bw * 0.04f)
+            canvas.save()
+            canvas.clipRect(fl, ft, fr, fb)
+            canvas.drawText(ff.value, tx, ty, formTextPaint)
+            canvas.restore()
+        }
+    }
+
     private fun settled() = scroller.isFinished && !scaling && zoomAnim?.isRunning != true
 
     private fun requestRenders(visiblePages: List<Int>) {
@@ -523,6 +642,9 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                                 crops[i] = c
                                 cache.remove(i)
                                 details.remove(i)
+                                staleLowPages.remove(i)
+                                staleDetailPages.remove(i)
+                                pageRenderOverrides.remove(i)
                                 relayoutKeepingPage()
                             }
                         }
@@ -533,32 +655,41 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
         val jobs = ArrayList<Renderer.Job>()
         val w = lowW
-        for (i in visiblePages) if (cache.get(i) == null) jobs += lowJob(d, l, i, w)
+        for (i in visiblePages) if (cache.get(i) == null || i in staleLowPages) jobs += lowJob(d, l, i, w)
 
         if (!settled()) {
             // keep low-res preloads only while moving
         } else {
             for (i in visiblePages) {
                 val needDetail = l.width(i) * zoom > w * 1.05f
-                if (!needDetail) continue
+                if (!needDetail) {
+                    if (staleDetailPages.remove(i)) {
+                        details.remove(i)
+                        if (i !in staleLowPages) pageRenderOverrides.remove(i)
+                    }
+                    continue
+                }
                 val want = visibleRect(l, i) ?: continue
                 val have = details[i]
-                if (have != null && have.zoom == zoom && covers(have.rect, want)) continue
+                if (have != null && have.zoom == zoom && covers(have.rect, want) && i !in staleDetailPages) continue
                 jobs += detailJob(d, l, i, expand(l, i, want))
             }
             details.keys.retainAll { it in visiblePages }
+            staleDetailPages.retainAll { it in visiblePages }
+            pageRenderOverrides.keys.retainAll { it in staleLowPages || it in staleDetailPages }
         }
         if (visiblePages.isNotEmpty()) {
             val first = visiblePages.min()
             val last = visiblePages.max()
             for (i in listOf(last + 1, first - 1, last + 2)) {
-                if (i in 0 until l.count && cache.get(i) == null) jobs += lowJob(d, l, i, w)
+                if (i in 0 until l.count && (cache.get(i) == null || i in staleLowPages)) jobs += lowJob(d, l, i, w)
             }
         }
         renderer.submit(jobs)
     }
 
     private fun lowJob(d: PdfDoc, l: PageLayout, i: Int, w: Int): Renderer.Job {
+        val gen = docGen
         val crop = cropFor(i)
         var bw = min(w, l.width(i).roundToInt().coerceAtLeast(1))
         var bh = (bw * l.height(i) / max(1f, l.width(i))).roundToInt()
@@ -568,15 +699,25 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         val fullH = max(1, (hh / crop.height).roundToInt())
         val ox = -(crop.left * fullW).roundToInt()
         val oy = -(crop.top * fullH).roundToInt()
-        return Renderer.Job("low:$i:$w:${crop.left}:${crop.top}", work = {
+        return Renderer.Job("low:$gen:$i:$w:${crop.left}:${crop.top}", work = {
             Bitmap.createBitmap(ww, hh, Bitmap.Config.ARGB_8888).also { d.render(i, it, ox, oy, fullW, fullH) }
         }, done = { bmp ->
-            if (bmp != null && doc === d && lowW == w) { cache.put(i, bmp); invalidate() }
-            else if (bmp == null) cache.trimToSize(cache.size() / 2)
+            if (doc !== d) return@Job
+            if (bmp != null && lowW == w) {
+                cache.put(i, bmp)
+                if (gen == docGen) {
+                    staleLowPages.remove(i)
+                    if (i !in staleDetailPages) pageRenderOverrides.remove(i)
+                }
+                invalidate()
+            } else if (bmp == null) {
+                cache.trimToSize(cache.size() / 2)
+            }
         })
     }
 
     private fun detailJob(d: PdfDoc, l: PageLayout, i: Int, r: RectF): Renderer.Job {
+        val gen = docGen
         val z = zoom
         val crop = cropFor(i)
         val pw = (l.width(i) * z).roundToInt()
@@ -590,12 +731,20 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         val bw = max(1, (r.width() * z).roundToInt())
         val bh = max(1, (r.height() * z).roundToInt())
         val rect = RectF(left / z, top / z, (left + bw) / z, (top + bh) / z)
-        return Renderer.Job("detail:$i:$z:${rect.left.toInt()}:${rect.top.toInt()}", work = {
+        return Renderer.Job("detail:$gen:$i:$z:${rect.left.toInt()}:${rect.top.toInt()}", work = {
             Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also {
                 d.render(i, it, -(cropOffX + left), -(cropOffY + top), fullW, fullH)
             }
         }, done = { bmp ->
-            if (bmp != null && doc === d && zoom == z) { details[i] = Detail(z, rect, bmp); invalidate() }
+            if (doc !== d) return@Job
+            if (bmp != null && zoom == z) {
+                details[i] = Detail(z, rect, bmp)
+                if (gen == docGen) {
+                    staleDetailPages.remove(i)
+                    if (i !in staleLowPages) pageRenderOverrides.remove(i)
+                }
+                invalidate()
+            }
         })
     }
 
@@ -653,6 +802,28 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
     private fun hitNorm(nx: Float, ny: Float, r: NormRect, pad: Float = 0.012f): Boolean =
         nx >= r.left - pad && nx <= r.right + pad && ny >= r.top - pad && ny <= r.bottom + pad
+
+    private fun hitTestFormCheckbox(x: Float, y: Float): FormField? {
+        if (selection != null || toolMode != ToolMode.NONE) return null
+        val hit = hitTestPage(x, y) ?: return null
+        val (p, nx, ny) = hit
+        if (annotations.any { a -> a.page == p && a.rects.any { hitNorm(nx, ny, it) } }) return null
+        if (signatures.any { s -> s.page == p && hitNorm(nx, ny, s.rect, 0.02f) }) return null
+        var best: FormField? = null
+        var bestDist = Float.MAX_VALUE
+        for (ff in formFields) {
+            if (ff.page != p || ff.kind != "checkbox") continue
+            if (!hitNorm(nx, ny, ff.bounds, 0.018f)) continue
+            val cx = (ff.bounds.left + ff.bounds.right) * 0.5f
+            val cy = (ff.bounds.top + ff.bounds.bottom) * 0.5f
+            val d2 = (nx - cx) * (nx - cx) + (ny - cy) * (ny - cy)
+            if (d2 < bestDist) {
+                bestDist = d2
+                best = ff
+            }
+        }
+        return best
+    }
 
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean { scaling = true; selectingDrag = false; stopMotion(); return true }
@@ -725,7 +896,21 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                 invalidate()
             }
         }
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val cb = hitTestFormCheckbox(e.x, e.y)
+            if (cb != null) {
+                consumedCheckboxDownTime = e.downTime
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                listener?.onFormFieldTap(cb)
+                return true
+            }
+            return false
+        }
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            if (e.downTime == consumedCheckboxDownTime) {
+                consumedCheckboxDownTime = -1L
+                return true
+            }
             if (selection != null) {
                 clearSelection()
                 return true
@@ -797,6 +982,13 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
             return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            val cb = hitTestFormCheckbox(e.x, e.y)
+            if (cb != null) {
+                consumedCheckboxDownTime = e.downTime
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                listener?.onFormFieldTap(cb)
+                return true
+            }
             animateZoom(if (zoom < 1.6f) 2.5f else 1f, e.x, e.y); return true
         }
     })
@@ -1131,6 +1323,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     fun release() {
         doc = null
         cache.evictAll(); details.clear()
+        staleLowPages.clear(); staleDetailPages.clear(); pageRenderOverrides.clear()
     }
 
     companion object {

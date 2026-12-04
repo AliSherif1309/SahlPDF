@@ -47,6 +47,7 @@ class PdfDoc private constructor(
     private val tempFile: java.io.File? = null,
 ) {
     val pageCount get() = sizes.size
+    @Volatile private var closed = false
 
     private val openPages = object : LinkedHashMap<Int, PdfPage>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PdfPage>): Boolean {
@@ -62,7 +63,10 @@ class PdfDoc private constructor(
         }
     )
 
-    private fun page(i: Int): PdfPage = openPages.getOrPut(i) { pdf.openPage(i) }
+    private fun page(i: Int): PdfPage {
+        if (closed) throw IllegalStateException("PdfDoc is closed")
+        return openPages.getOrPut(i) { pdf.openPage(i) }
+    }
 
     /** Renders page [i] scaled to [drawW]x[drawH], shifted by ([startX], [startY]), into [bmp]. */
     fun render(i: Int, bmp: Bitmap, startX: Int, startY: Int, drawW: Int, drawH: Int) {
@@ -504,6 +508,7 @@ class PdfDoc private constructor(
     }.getOrDefault("")
 
     fun toc(): List<TocItem> {
+        if (closed) return emptyList()
         val out = ArrayList<TocItem>()
         fun walk(list: List<PdfDocument.Bookmark>, depth: Int) {
             for (b in list) {
@@ -516,9 +521,11 @@ class PdfDoc private constructor(
         return out
     }
 
-    fun title(): String? = runCatching { pdf.getDocumentMeta().title }.getOrNull()?.takeIf { it.isNotBlank() }
+    fun title(): String? = if (closed) null else runCatching { pdf.getDocumentMeta().title }.getOrNull()?.takeIf { it.isNotBlank() }
 
     fun close() {
+        if (closed) return
+        closed = true
         openPages.values.forEach { runCatching { it.close() } }
         openPages.clear()
         runCatching { pdf.close() }
@@ -536,7 +543,7 @@ class PdfDoc private constructor(
             core ?: synchronized(this) { core ?: PdfiumCore(c.applicationContext).also { core = it } }
 
         /** Opens [uri]; throws [io.legere.pdfiumandroid.PdfPasswordException] when a (correct) password is needed. */
-        fun open(c: Context, uri: Uri, password: String?): PdfDoc {
+        fun open(c: Context, uri: Uri, password: String?, knownSizes: List<PageSize>? = null): PdfDoc {
             var temp: java.io.File? = null
             var pfd: ParcelFileDescriptor? = null
             var pdf: PdfDocument? = null
@@ -564,10 +571,15 @@ class PdfDoc private constructor(
                 }
                 val n = pdf.getPageCount()
                 if (n <= 0) error("No pages")
-                val sizes = ArrayList<PageSize>(n)
-                for (i in 0 until n) {
-                    pdf.openPage(i).use { p ->
-                        sizes += PageSize(p.getPageWidthPoint().toFloat(), p.getPageHeightPoint().toFloat())
+                val sizes = if (knownSizes != null && knownSizes.size == n) {
+                    knownSizes
+                } else {
+                    ArrayList<PageSize>(n).apply {
+                        for (i in 0 until n) {
+                            pdf.openPage(i).use { p ->
+                                add(PageSize(p.getPageWidthPoint().toFloat(), p.getPageHeightPoint().toFloat()))
+                            }
+                        }
                     }
                 }
                 return PdfDoc(pdf, pfd!!, sizes, temp)
@@ -598,11 +610,30 @@ class Renderer {
     @Volatile var quit = false; private set
 
     /** Runs [block] on the PDF thread and delivers its result on the main thread. */
-    fun <T> call(block: () -> T, result: (Result<T>) -> Unit) {
+    fun <T> call(block: () -> T, result: (Result<T>) -> Unit): Boolean =
         bg.post {
             val r = runCatching { block() }
             main.post { if (!quit) result(r) }
         }
+
+    /**
+     * Runs [block] on the PDF thread and delivers its result to [result], or [onDropped] if
+     * [quit] became true before delivery so callers can release resources (e.g., temp files).
+     */
+    fun <T> callOrDrop(
+        block: () -> T,
+        onDropped: (Result<T>) -> Unit,
+        result: (Result<T>) -> Unit,
+    ): Boolean {
+        if (quit) return false
+        return bg.post {
+            val r = runCatching { block() }
+            main.post { if (!quit) result(r) else onDropped(r) }
+        }
+    }
+
+    fun clearWaiting() {
+        synchronized(lock) { waiting.clear() }
     }
 
     fun submit(jobs: List<Job>) {
