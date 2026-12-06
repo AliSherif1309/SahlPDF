@@ -232,12 +232,10 @@ object SahlUi {
             card.addView(btnRow)
         }
 
-        val relayout = {
+        val relayout: () -> Unit = {
             applyDialogWindowSize(activity, dlg, isSheet = false)
             val maxBodyH = (activity.resources.displayMetrics.heightPixels * 0.62f).roundToInt()
-            scroll.layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-                // Constrain scroll height only when needed by measuring on layout
-            }
+            scroll.layoutParams = LinearLayout.LayoutParams(-1, -2)
             card.post {
                 if (scroll.height > maxBodyH) {
                     scroll.layoutParams = LinearLayout.LayoutParams(-1, maxBodyH)
@@ -336,7 +334,7 @@ object SahlUi {
             insets
         }
 
-        val relayout = {
+        val relayout: () -> Unit = {
             applyDialogWindowSize(activity, dlg, isSheet = true)
             val dm = activity.resources.displayMetrics
             val isWide = dm.widthPixels > dp(560)
