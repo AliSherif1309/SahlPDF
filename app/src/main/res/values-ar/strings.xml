@@ -181,4 +181,26 @@
     <string name="confirm_password_hint">تأكيد كلمة المرور</string>
     <string name="passwords_mismatch">كلمتا المرور غير متطابقتين</string>
     <string name="password_empty">أدخل كلمة مرور غير فارغة</string>
+    <string name="crash_report_title">تقرير أعطال سهل</string>
+    <string name="crash_copy_report">نسخ التقرير</string>
+    <string name="crash_no_report">لا يوجد تقرير</string>
+    <string name="sahl_union">اتحاد سهل</string>
+    <string name="rotate_90">90°</string>
+    <string name="move_up">نقل لأعلى</string>
+    <string name="move_down">نقل لأسفل</string>
+    <string name="move_left">نقل لليسار</string>
+    <string name="move_right">نقل لليمين</string>
+    <string name="decrease_size">تصغير</string>
+    <string name="increase_size">تكبير</string>
+    <string name="format_bold">غامق</string>
+    <string name="format_italic">مائل</string>
+    <string name="format_bullet">قائمة نقطية</string>
+    <string name="format_checklist">قائمة مهام</string>
+    <string name="tts_pause">إيقاف مؤقت</string>
+    <string name="tts_play">تشغيل</string>
+    <string name="search_results_list">كل نتائج البحث</string>
+    <string name="prev_match">النتيجة السابقة</string>
+    <string name="next_match">النتيجة التالية</string>
+    <string name="clear_search">مسح البحث</string>
+    <string name="install_app">تحميل التطبيق</string>
 </resources>

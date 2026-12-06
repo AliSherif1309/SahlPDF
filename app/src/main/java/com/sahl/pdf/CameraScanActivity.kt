@@ -1,18 +1,20 @@
 package com.sahl.pdf
 
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
-import android.graphics.Typeface
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -27,6 +29,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.max
 
 /**
  * Built-in Camera2 document capture screen so Scan to PDF works on every device
@@ -43,6 +46,7 @@ class CameraScanActivity : Activity() {
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var sensorOrientation = 90
+    private var previewSize: Size? = null
     private var capturing = false
 
     private fun dp(v: Number) = Ui.dp(this, v)
@@ -50,6 +54,7 @@ class CameraScanActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlCore.enableEdgeToEdge(this, darkBars = true)
         outputPath = intent.getStringExtra(EXTRA_OUTPUT_PATH) ?: run { finish(); return }
         val pal = Palette(this)
 
@@ -68,14 +73,16 @@ class CameraScanActivity : Activity() {
         topBar.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_back)
             setColorFilter(Color.WHITE)
+            contentDescription = getString(R.string.app_name)
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            Ui.focusable(this, Color.TRANSPARENT, dp(22).toFloat(), pal.gold)
             setOnClickListener { finish() }
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
         topBar.addView(TextView(this).apply {
             text = getString(R.string.scan_to_pdf)
             textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(6), 0, 0, 0)
         })
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -84,7 +91,7 @@ class CameraScanActivity : Activity() {
             text = getString(R.string.capture_photo)
             setTextColor(Color.WHITE)
             textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             gravity = Gravity.CENTER
             setPadding(dp(28), dp(14), dp(28), dp(14))
             Ui.focusable(this, pal.accent, dp(28).toFloat(), pal.gold)
@@ -94,7 +101,7 @@ class CameraScanActivity : Activity() {
             bottomMargin = dp(28)
         })
         root.setOnApplyWindowInsetsListener { _, insets ->
-            val (l, t, r, b) = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val (l, t, r, b) = if (Build.VERSION.SDK_INT >= 30) {
                 val ins = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
                 intArrayOf(ins.left, ins.top, ins.right, ins.bottom)
             } else {
@@ -111,6 +118,42 @@ class CameraScanActivity : Activity() {
         setContentView(root)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::preview.isInitialized) {
+            preview.post { configurePreviewTransform(preview.width, preview.height) }
+        }
+    }
+
+    private fun displayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= 30) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+
+    private fun configurePreviewTransform(viewWidth: Int, viewHeight: Int) {
+        val prev = previewSize ?: return
+        if (viewWidth <= 0 || viewHeight <= 0 || !preview.isAvailable) return
+        val rotation = displayRotation()
+        val matrix = Matrix()
+        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+        val bufferRect = RectF(0f, 0f, prev.height.toFloat(), prev.width.toFloat())
+        val centerX = viewRect.centerX()
+        val centerY = viewRect.centerY()
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+            val scale = max(viewHeight.toFloat() / prev.height, viewWidth.toFloat() / prev.width)
+            matrix.postScale(scale, scale, centerX, centerY)
+            matrix.postRotate(90f * (rotation - 2), centerX, centerY)
+        } else if (rotation == Surface.ROTATION_180) {
+            matrix.postRotate(180f, centerX, centerY)
+        }
+        preview.setTransform(matrix)
+    }
+
     override fun onResume() {
         super.onResume()
         bgThread = HandlerThread("cam_scan").apply { start() }
@@ -120,7 +163,9 @@ class CameraScanActivity : Activity() {
         } else {
             preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { openCamera() }
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    configurePreviewTransform(w, h)
+                }
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
@@ -159,7 +204,9 @@ class CameraScanActivity : Activity() {
                 .filter { it.width <= 1920 && it.height <= 1920 }
                 .maxByOrNull { it.width * it.height } ?: prevSizes[0]
 
+            previewSize = bestPrev
             preview.surfaceTexture?.setDefaultBufferSize(bestPrev.width, bestPrev.height)
+            runOnUiThread { configurePreviewTransform(preview.width, preview.height) }
 
             reader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ r ->
@@ -234,8 +281,7 @@ class CameraScanActivity : Activity() {
                 addTarget(jpegSurface)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                @Suppress("DEPRECATION")
-                val rot = windowManager.defaultDisplay.rotation
+                val rot = displayRotation()
                 val deg = when (rot) {
                     Surface.ROTATION_90 -> 90
                     Surface.ROTATION_180 -> 180

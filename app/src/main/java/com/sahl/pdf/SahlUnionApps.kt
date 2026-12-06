@@ -22,7 +22,7 @@ import java.net.URL
 /**
  * Shows all Sahl Union apps inside Settings:
  *  - Installed apps show their real icon and open on tap.
- *  - Uninstalled apps show a Sahl emerald & gold install badge (⬇) and directly download the latest APK.
+ *  - Uninstalled apps show a Sahl emerald & gold download badge and directly download the latest APK.
  */
 object SahlUnionApps {
     private data class UnionApp(
@@ -49,6 +49,7 @@ object SahlUnionApps {
 
     fun strip(c: Context, textColor: Int): View {
         val pm = c.packageManager
+        val pal = Palette(c)
         val d = c.resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
         val ar = c.resources.configuration.locales[0].language == "ar"
@@ -74,7 +75,8 @@ object SahlUnionApps {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(px(6), px(4), px(10), px(4))
-                alpha = if (info != null) 1f else 0.72f
+                alpha = if (info != null) 1f else 0.78f
+                Ui.focusable(this, Color.TRANSPARENT, px(12).toFloat(), pal.gold)
                 setOnClickListener {
                     if (installedPkg != null) {
                         try { pm.getLaunchIntentForPackage(installedPkg)?.let { c.startActivity(it) } } catch (_: Exception) { }
@@ -94,13 +96,13 @@ object SahlUnionApps {
                     background = GradientDrawable().apply {
                         setColor(0xFF0B3B30.toInt())
                         cornerRadius = px(12).toFloat()
-                        setStroke(px(1), 0xFFD4AF37.toInt())
+                        setStroke(px(1), pal.gold)
                     }
-                    addView(TextView(c).apply {
-                        text = "⬇"
-                        textSize = 17f
-                        setTextColor(0xFFF5C84C.toInt())
-                        gravity = Gravity.CENTER
+                    addView(ImageView(c).apply {
+                        setImageResource(R.drawable.ic_download)
+                        setColorFilter(pal.gold)
+                        contentDescription = c.getString(R.string.install_app)
+                        setPadding(px(10), px(10), px(10), px(10))
                     }, FrameLayout.LayoutParams(-1, -1))
                 }
                 item.addView(badge, LinearLayout.LayoutParams(px(44), px(44)))
@@ -115,6 +117,7 @@ object SahlUnionApps {
                 text = label
                 textSize = 11f
                 setTextColor(if (info != null) textColor else Color.argb(190, Color.red(textColor), Color.green(textColor), Color.blue(textColor)))
+                SahlUi.applyFont(this)
                 maxLines = 1
                 gravity = Gravity.CENTER
                 setPadding(0, px(4), 0, 0)

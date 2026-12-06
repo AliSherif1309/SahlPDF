@@ -1,10 +1,8 @@
 package com.sahl.pdf
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.Typeface
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -42,6 +40,7 @@ class MergeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlCore.enableEdgeToEdge(this)
         pal = Palette(this)
         buildUi()
         val initial = if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -50,6 +49,11 @@ class MergeActivity : Activity() {
             @Suppress("DEPRECATION") intent.getParcelableArrayListExtra(EXTRA_URIS)
         }
         if (!initial.isNullOrEmpty()) loadUris(initial)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.reconfigureOpenDialogs()
     }
 
     override fun onDestroy() {
@@ -72,6 +76,7 @@ class MergeActivity : Activity() {
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_back)
             setColorFilter(pal.text)
+            contentDescription = getString(R.string.app_name)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             Ui.focusable(this, 0, dp(22).toFloat(), pal.gold)
             setOnClickListener { finish() }
@@ -80,14 +85,24 @@ class MergeActivity : Activity() {
         header.addView(TextView(this).apply {
             text = getString(R.string.merge_pdfs)
             textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(pal.text)
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(4), 0, dp(8), 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
 
-        header.addView(pill("+ " + getString(R.string.add_pdfs), pal.card, pal.text) { pickPdfs() },
-            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        header.addView(pill(getString(R.string.merge_save), pal.accent, Color.WHITE) { startSave() })
+        header.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_add,
+                label = getString(R.string.add_pdfs),
+                contentDesc = getString(R.string.add_pdfs),
+                bgColor = pal.card,
+                fgColor = pal.text,
+                strokeColor = pal.divider,
+            ) { pickPdfs() },
+            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) },
+        )
+        header.addView(pill(getString(R.string.merge_save), pal.accent, pal.onAccent) { startSave() })
         root.addView(header)
 
         val body = FrameLayout(this)
@@ -107,6 +122,7 @@ class MergeActivity : Activity() {
             text = getString(R.string.merge_empty)
             textSize = 15f
             setTextColor(pal.sub)
+            SahlUi.applyFont(this)
             gravity = Gravity.CENTER
             setPadding(dp(32), dp(32), dp(32), dp(32))
         }
@@ -122,11 +138,27 @@ class MergeActivity : Activity() {
             setBackgroundColor(pal.card)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        bar.addView(pill("▲", pal.bg, pal.text) { move(-1) },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        bar.addView(pill("▼", pal.bg, pal.text) { move(1) },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        bar.addView(pill(getString(R.string.delete), Color.parseColor("#B83B3B"), Color.WHITE) { remove() },
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_up,
+                contentDesc = getString(R.string.move_up),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { move(-1) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_down,
+                contentDesc = getString(R.string.move_down),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { move(1) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        bar.addView(pill(getString(R.string.delete), pal.danger, pal.onAccent) { remove() },
             LinearLayout.LayoutParams(0, -2, 1.2f))
         root.addView(bar)
 
@@ -137,7 +169,7 @@ class MergeActivity : Activity() {
         text = label
         setTextColor(fg)
         textSize = 13.5f
-        typeface = Typeface.DEFAULT_BOLD
+        SahlUi.applyFont(this, bold = true)
         gravity = Gravity.CENTER
         setPadding(dp(12), dp(9), dp(12), dp(9))
         Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
@@ -221,18 +253,20 @@ class MergeActivity : Activity() {
                     progress.visibility = View.GONE
                     if (ok) {
                         Library.keepAccess(this, outUri, grantFlags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                        AlertDialog.Builder(this)
-                            .setMessage(R.string.saved_pdf)
-                            .setPositiveButton(R.string.open) { _, _ ->
+                        SahlUi.sahlDialog(
+                            activity = this,
+                            message = getString(R.string.saved_pdf),
+                            positiveText = getString(R.string.open),
+                            onPositive = {
                                 startActivity(
                                     Intent(this, ReaderActivity::class.java)
                                         .setData(outUri)
                                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 )
                                 finish()
-                            }
-                            .setNegativeButton(android.R.string.ok, null)
-                            .show()
+                            },
+                            negativeText = getString(android.R.string.ok),
+                        )
                     } else {
                         Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                     }
@@ -259,8 +293,14 @@ class MergeActivity : Activity() {
             val row = (convertView as? LinearLayout) ?: LinearLayout(this@MergeActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
-                addView(TextView(context).apply { textSize = 15f; typeface = Typeface.DEFAULT_BOLD })
-                addView(TextView(context).apply { textSize = 12.5f })
+                addView(TextView(context).apply {
+                    textSize = 15f
+                    SahlUi.applyFont(this, bold = true)
+                })
+                addView(TextView(context).apply {
+                    textSize = 12.5f
+                    SahlUi.applyFont(this)
+                })
             }
             val it = items[position]
             val sel = position == selected
