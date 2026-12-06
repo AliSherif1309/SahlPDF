@@ -112,24 +112,26 @@ object PdfBackup {
         }.toString(2)
     }
 
-    private fun encodeValue(value: Any): JSONObject? = when (value) {
-        is Boolean -> JSONObject().put("type", "boolean").put("value", value)
-        is Int -> JSONObject().put("type", "int").put("value", value)
-        is Long -> JSONObject().put("type", "long").put("value", value)
-        is Float -> {
-            if (!value.isFinite()) null
-            else JSONObject().put("type", "float").put("value", value.toDouble())
-        }
-        is String -> JSONObject().put("type", "string").put("value", value)
-        is Set<*> -> {
-            val arr = JSONArray()
-            for (item in value) {
-                if (item !is String) return null
-                arr.put(item)
+    private fun encodeValue(value: Any): JSONObject? {
+        return when (value) {
+            is Boolean -> JSONObject().put("type", "boolean").put("value", value)
+            is Int -> JSONObject().put("type", "int").put("value", value)
+            is Long -> JSONObject().put("type", "long").put("value", value)
+            is Float -> {
+                if (!value.isFinite()) null
+                else JSONObject().put("type", "float").put("value", value.toDouble())
             }
-            JSONObject().put("type", "string_set").put("value", arr)
+            is String -> JSONObject().put("type", "string").put("value", value)
+            is Set<*> -> {
+                val arr = JSONArray()
+                for (item in value) {
+                    if (item !is String) return null
+                    arr.put(item)
+                }
+                JSONObject().put("type", "string_set").put("value", arr)
+            }
+            else -> null
         }
-        else -> null
     }
 
     /** Strictly validates and parses a backup JSON payload without mutating any state. */
