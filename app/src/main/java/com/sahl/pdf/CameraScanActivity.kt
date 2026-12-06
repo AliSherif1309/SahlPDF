@@ -39,6 +39,7 @@ class CameraScanActivity : Activity() {
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
+    private var previewSurface: Surface? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var sensorOrientation = 90
@@ -201,15 +202,17 @@ class CameraScanActivity : Activity() {
 
     private fun startPreview(dev: CameraDevice) {
         val st = preview.surfaceTexture ?: return
-        val previewSurface = Surface(st)
         val jpegSurface = reader?.surface ?: return
+        try { previewSurface?.release() } catch (_: Exception) {}
+        val surf = Surface(st)
+        previewSurface = surf
         try {
             val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
+                addTarget(surf)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             }
             @Suppress("DEPRECATION")
-            dev.createCaptureSession(listOf(previewSurface, jpegSurface), object : CameraCaptureSession.StateCallback() {
+            dev.createCaptureSession(listOf(surf, jpegSurface), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     if (camera == null) return
                     session = s
@@ -254,6 +257,8 @@ class CameraScanActivity : Activity() {
         session = null
         try { camera?.close() } catch (_: Exception) {}
         camera = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
         try { reader?.close() } catch (_: Exception) {}
         reader = null
     }

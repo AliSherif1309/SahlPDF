@@ -29,9 +29,13 @@ object PdfExporter {
                 val sz = doc.sizes[i]
                 val pw = max(1, sz.width.roundToInt())
                 val ph = max(1, sz.height.roundToInt())
-                val scale = (1440f / max(pw, ph)).coerceIn(1f, 2.5f)
-                val bw = max(1, (pw * scale).roundToInt())
-                val bh = max(1, (ph * scale).roundToInt())
+                val (bw, bh) = PdfTools.fitBitmapSize(
+                    pageW = pw.toFloat(),
+                    pageH = ph.toFloat(),
+                    targetMaxSide = 1440f,
+                    minScale = 1f,
+                    maxScale = 2.5f,
+                )
                 val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
                 try {
                     doc.render(i, bmp, 0, 0, bw, bh)

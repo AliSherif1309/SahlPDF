@@ -530,17 +530,36 @@ class PdfDoc private constructor(
         openPages.clear()
         runCatching { pdf.close() }
         runCatching { pfd.close() }
-        runCatching { tempFile?.delete() }
+        tempFile?.let { f ->
+            activeTempFiles.remove(f.name)
+            runCatching { f.delete() }
+        }
     }
 
     companion object {
         @Volatile private var core: PdfiumCore? = null
+        private val activeTempFiles = java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        )
+        private val orphanCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
         private val scannedExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "sahl-scanned-words").apply { isDaemon = true }
         }
 
         private fun core(c: Context): PdfiumCore =
             core ?: synchronized(this) { core ?: PdfiumCore(c.applicationContext).also { core = it } }
+
+        /** Removes orphaned sahl_*.pdf cache copies left behind by prior killed sessions. */
+        fun cleanOrphanedTempFiles(c: Context) {
+            if (!orphanCleaned.compareAndSet(false, true)) return
+            val files = runCatching { c.applicationContext.cacheDir.listFiles() }.getOrNull() ?: return
+            for (f in files) {
+                val n = f.name
+                if (f.isFile && n.startsWith("sahl_") && n.endsWith(".pdf") && !activeTempFiles.contains(n)) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
 
         /** Opens [uri]; throws [io.legere.pdfiumandroid.PdfPasswordException] when a (correct) password is needed. */
         fun open(c: Context, uri: Uri, password: String?, knownSizes: List<PageSize>? = null): PdfDoc {
@@ -562,6 +581,7 @@ class PdfDoc private constructor(
                 }
                 if (pdf == null) {
                     val tmp = java.io.File.createTempFile("sahl_", ".pdf", c.cacheDir)
+                    activeTempFiles.add(tmp.name)
                     temp = tmp
                     val inp = c.contentResolver.openInputStream(uri) ?: error("Cannot open stream")
                     inp.use { src -> tmp.outputStream().use { dst -> src.copyTo(dst) } }
@@ -586,7 +606,10 @@ class PdfDoc private constructor(
             } catch (e: Throwable) {
                 runCatching { pdf?.close() }
                 runCatching { pfd?.close() }
-                runCatching { temp?.delete() }
+                temp?.let { f ->
+                    activeTempFiles.remove(f.name)
+                    runCatching { f.delete() }
+                }
                 throw e
             }
         }

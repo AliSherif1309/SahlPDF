@@ -66,7 +66,9 @@ class MainActivity : Activity() {
     private val selectedUris = LinkedHashSet<String>()
     private var cachedDeviceRows: List<Row>? = null
     private val io = Executors.newFixedThreadPool(2)
-    private val thumbs = LruCache<String, Bitmap>(8 * 1024 * 1024)
+    private val thumbs = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private var release: Updater.Release? = null
 
     private fun dp(v: Number) = Ui.dp(this, v)
@@ -77,6 +79,19 @@ class MainActivity : Activity() {
         pal = Palette(this)
         deviceTab = savedInstanceState?.getBoolean("device") ?: false
         buildUi()
+        val appCtx = applicationContext
+        io.execute {
+            PdfDoc.cleanOrphanedTempFiles(appCtx)
+            val scansDir = java.io.File(appCtx.cacheDir, "scans")
+            val cutoff = System.currentTimeMillis() - 24L * 3600_000L
+            runCatching {
+                scansDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".jpg", ignoreCase = true) && f.lastModified() < cutoff) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+        }
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -567,26 +582,6 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun rowMenu(r: Row) {
-        val labels = ArrayList<String>()
-        val actions = ArrayList<() -> Unit>()
-        if (r.book != null) {
-            labels += getString(R.string.remove_recent); actions += { Library.remove(this, r.book.key); refresh() }
-        }
-        if (r.uri.scheme == "content") {
-            labels += getString(R.string.share); actions += {
-                start(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/pdf")
-                    .putExtra(Intent.EXTRA_STREAM, r.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.share)))
-            }
-            labels += getString(R.string.open_with); actions += {
-                start(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(r.uri, "application/pdf")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.open_with)))
-            }
-        }
-        if (labels.isEmpty()) return
-        AlertDialog.Builder(this).setTitle(r.name).setItems(labels.toTypedArray()) { _, w -> actions[w]() }.show()
     }
 
     private fun start(i: Intent) {

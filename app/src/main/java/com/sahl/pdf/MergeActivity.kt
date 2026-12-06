@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
@@ -201,6 +202,7 @@ class MergeActivity : Activity() {
             loadUris(uris)
         } else if (requestCode == REQ_SAVE) {
             val outUri = data.data ?: return
+            val grantFlags = data.flags
             val snapshot = items.toList()
             progress.visibility = View.VISIBLE
             Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
@@ -210,15 +212,23 @@ class MergeActivity : Activity() {
                         PdfTools.merge(this, snapshot.map { it.uri }, os)
                     } ?: error("Cannot write")
                     true
-                } catch (_: Throwable) { false }
+                } catch (_: Throwable) {
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, outUri) }
+                    false
+                }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
                     if (ok) {
+                        Library.keepAccess(this, outUri, grantFlags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                         AlertDialog.Builder(this)
                             .setMessage(R.string.saved_pdf)
                             .setPositiveButton(R.string.open) { _, _ ->
-                                startActivity(Intent(this, ReaderActivity::class.java).setData(outUri))
+                                startActivity(
+                                    Intent(this, ReaderActivity::class.java)
+                                        .setData(outUri)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                )
                                 finish()
                             }
                             .setNegativeButton(android.R.string.ok, null)
