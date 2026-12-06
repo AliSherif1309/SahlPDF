@@ -1,6 +1,9 @@
 package com.sahl.pdf
 
+import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.Gravity
@@ -10,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 
 class SettingsActivity : Activity() {
     companion object {
@@ -23,7 +27,18 @@ class SettingsActivity : Activity() {
         const val TWO_PAGE = "two_page"
         const val CROP_MARGINS = "crop_margins"
         const val TV_DEFAULTS_DONE = "tv_defaults_done"
+
+        private const val REQ_EXPORT_BACKUP = 4101
+        private const val REQ_IMPORT_BACKUP = 4102
+        private const val REQ_PERM_STORAGE = 4103
+        private const val REQ_PERM_CAMERA = 4104
     }
+
+    private val io = Executors.newSingleThreadExecutor()
+    private var refreshReadingUi: (() -> Unit)? = null
+    private var healthRefresh: (() -> Unit)? = null
+    private var requestedStorageOnce = false
+    private var requestedCameraOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,11 +92,11 @@ class SettingsActivity : Activity() {
             setBackgroundColor(pal.divider)
             layoutParams = LinearLayout.LayoutParams(-1, dp(1))
         }
-        fun toggleRow(labelRes: Int, key: String, def: Boolean): View =
+        fun toggleRow(labelRes: Int, key: String, def: Boolean): SahlUi.SahlToggleRow =
             SahlUi.SahlToggleRow(this, getString(labelRes), sp.getBoolean(key, def)) { checked ->
                 sp.edit().putBoolean(key, checked).apply()
             }
-        fun textRow(title: String, subtitle: String, subColor: Int, click: (TextView) -> Unit): View {
+        fun textRowWithSub(title: String, subtitle: String, subColor: Int, click: (TextView) -> Unit): Pair<View, TextView> {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(4), dp(14), dp(4), dp(14))
@@ -102,13 +117,15 @@ class SettingsActivity : Activity() {
             row.addView(sub)
             Ui.focusable(row, 0, dp(12).toFloat(), pal.gold)
             row.setOnClickListener { click(sub) }
-            return row
+            return row to sub
         }
+        fun textRow(title: String, subtitle: String, subColor: Int, click: (TextView) -> Unit): View =
+            textRowWithSub(title, subtitle, subColor, click).first
 
         val reading = card()
         val flowLabels = arrayOf(getString(R.string.mode_vertical), getString(R.string.mode_ltr), getString(R.string.mode_rtl))
         val curFlow = sp.getInt(FLOW_MODE, 0).coerceIn(0, 2)
-        reading.addView(textRow(getString(R.string.reading_mode), flowLabels[curFlow], pal.accent) { sub ->
+        val (flowRow, flowSub) = textRowWithSub(getString(R.string.reading_mode), flowLabels[curFlow], pal.accent) { sub ->
             val current = sp.getInt(FLOW_MODE, 0).coerceIn(0, 2)
             SahlUi.sahlChoiceSheet(
                 activity = this,
@@ -121,11 +138,12 @@ class SettingsActivity : Activity() {
                     }
                 },
             )
-        })
+        }
+        reading.addView(flowRow)
         reading.addView(divider())
         val fitLabels = arrayOf(getString(R.string.fit_width), getString(R.string.fit_page))
         val curFit = sp.getInt(FIT_MODE, 0).coerceIn(0, 1)
-        reading.addView(textRow(getString(R.string.fit_mode), fitLabels[curFit], pal.accent) { sub ->
+        val (fitRow, fitSub) = textRowWithSub(getString(R.string.fit_mode), fitLabels[curFit], pal.accent) { sub ->
             val current = sp.getInt(FIT_MODE, 0).coerceIn(0, 1)
             SahlUi.sahlChoiceSheet(
                 activity = this,
@@ -138,11 +156,14 @@ class SettingsActivity : Activity() {
                     }
                 },
             )
-        })
+        }
+        reading.addView(fitRow)
         reading.addView(divider())
-        reading.addView(toggleRow(R.string.two_page, TWO_PAGE, false))
+        val twoPageToggle = toggleRow(R.string.two_page, TWO_PAGE, false)
+        reading.addView(twoPageToggle)
         reading.addView(divider())
-        reading.addView(toggleRow(R.string.crop_margins, CROP_MARGINS, false))
+        val cropMarginsToggle = toggleRow(R.string.crop_margins, CROP_MARGINS, false)
+        reading.addView(cropMarginsToggle)
         reading.addView(divider())
         val themeLabels = arrayOf(
             getString(R.string.theme_light),
@@ -151,7 +172,7 @@ class SettingsActivity : Activity() {
             getString(R.string.theme_emerald),
         )
         val curTheme = sp.getInt(READING_THEME, if (sp.getBoolean(NIGHT, false)) 1 else 0).coerceIn(0, 3)
-        reading.addView(textRow(getString(R.string.reading_theme), themeLabels[curTheme], pal.accent) { sub ->
+        val (themeRow, themeSub) = textRowWithSub(getString(R.string.reading_theme), themeLabels[curTheme], pal.accent) { sub ->
             val current = sp.getInt(READING_THEME, if (sp.getBoolean(NIGHT, false)) 1 else 0).coerceIn(0, 3)
             SahlUi.sahlChoiceSheet(
                 activity = this,
@@ -167,10 +188,41 @@ class SettingsActivity : Activity() {
                     }
                 },
             )
-        })
+        }
+        reading.addView(themeRow)
         reading.addView(divider())
-        reading.addView(toggleRow(R.string.set_keep_screen, KEEP_SCREEN, true))
+        val keepScreenToggle = toggleRow(R.string.set_keep_screen, KEEP_SCREEN, true)
+        reading.addView(keepScreenToggle)
         content.addView(reading)
+
+        refreshReadingUi = {
+            flowSub.text = flowLabels[sp.getInt(FLOW_MODE, 0).coerceIn(0, 2)]
+            fitSub.text = fitLabels[sp.getInt(FIT_MODE, 0).coerceIn(0, 1)]
+            twoPageToggle.setChecked(sp.getBoolean(TWO_PAGE, false), animate = false)
+            cropMarginsToggle.setChecked(sp.getBoolean(CROP_MARGINS, false), animate = false)
+            val themeIdx = sp.getInt(READING_THEME, if (sp.getBoolean(NIGHT, false)) 1 else 0).coerceIn(0, 3)
+            themeSub.text = themeLabels[themeIdx]
+            keepScreenToggle.setChecked(sp.getBoolean(KEEP_SCREEN, true), animate = false)
+        }
+
+        val tools = card()
+        tools.addView(textRow(getString(R.string.setup_permissions), getString(R.string.setup_permissions_sub), pal.sub) {
+            healthRefresh = PdfHealthCheck.showSheet(
+                activity = this,
+                onRequestStorage = { requestLegacyStoragePermission() },
+                onRequestCamera = { requestCameraPermission() },
+                onDismiss = { healthRefresh = null },
+            )
+        })
+        tools.addView(divider())
+        tools.addView(textRow(getString(R.string.backup_export), getString(R.string.backup_export_sub), pal.sub) {
+            launchExportBackup()
+        })
+        tools.addView(divider())
+        tools.addView(textRow(getString(R.string.backup_import), getString(R.string.backup_import_sub), pal.sub) {
+            launchImportBackup()
+        })
+        content.addView(tools)
 
         val updates = card()
         updates.addView(textRow(Updater.checkText(this), getString(R.string.version_label, BuildConfig.VERSION_NAME), pal.sub) { sub ->
@@ -237,6 +289,151 @@ class SettingsActivity : Activity() {
 
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        healthRefresh?.invoke()
+    }
+
+    override fun onDestroy() {
+        healthRefresh = null
+        io.shutdown()
+        super.onDestroy()
+    }
+
+    private fun requestLegacyStoragePermission() {
+        val perm = Manifest.permission.READ_EXTERNAL_STORAGE
+        if (requestedStorageOnce && !shouldShowRequestPermissionRationale(perm)) {
+            PdfHealthCheck.openAppDetailsSettings(this)
+            return
+        }
+        requestedStorageOnce = true
+        requestPermissions(arrayOf(perm), REQ_PERM_STORAGE)
+    }
+
+    private fun requestCameraPermission() {
+        val perm = Manifest.permission.CAMERA
+        if (requestedCameraOnce && !shouldShowRequestPermissionRationale(perm)) {
+            PdfHealthCheck.openAppDetailsSettings(this)
+            return
+        }
+        requestedCameraOnce = true
+        requestPermissions(arrayOf(perm), REQ_PERM_CAMERA)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_PERM_STORAGE -> {
+                if (!granted && !shouldShowRequestPermissionRationale(Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                    PdfHealthCheck.openAppDetailsSettings(this)
+                }
+                healthRefresh?.invoke()
+            }
+            REQ_PERM_CAMERA -> {
+                if (!granted && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+                    PdfHealthCheck.openAppDetailsSettings(this)
+                }
+                healthRefresh?.invoke()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchExportBackup() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, PdfBackup.DEFAULT_FILE_NAME)
+        }
+        try {
+            startActivityForResult(intent, REQ_EXPORT_BACKUP)
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.no_picker, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchImportBackup() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+        }
+        try {
+            startActivityForResult(intent, REQ_IMPORT_BACKUP)
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.no_picker, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Platform Activity result callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_EXPORT_BACKUP -> {
+                io.execute {
+                    val json = PdfBackup.exportFromContext(this)
+                    val ok = PdfBackup.writeToUri(this, uri, json)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        Toast.makeText(
+                            this,
+                            if (ok) R.string.backup_export_done else R.string.backup_export_failed,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            REQ_IMPORT_BACKUP -> {
+                io.execute {
+                    val raw = PdfBackup.readFromUri(this, uri)
+                    if (raw == null) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            Toast.makeText(this, R.string.backup_import_failed, Toast.LENGTH_SHORT).show()
+                        }
+                        return@execute
+                    }
+                    val parsed = PdfBackup.parseAndValidate(raw)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        when (parsed) {
+                            is PdfBackup.ParseResult.Invalid -> {
+                                Toast.makeText(this, R.string.backup_import_invalid, Toast.LENGTH_SHORT).show()
+                            }
+                            is PdfBackup.ParseResult.Valid -> {
+                                SahlUi.sahlDialog(
+                                    activity = this,
+                                    title = getString(R.string.backup_import_confirm_title),
+                                    message = getString(R.string.backup_import_confirm_body, parsed.entryCount),
+                                    positiveText = getString(R.string.backup_import_restore),
+                                    onPositive = {
+                                        io.execute {
+                                            val count = PdfBackup.applyToContext(this, parsed)
+                                            runOnUiThread {
+                                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                                refreshReadingUi?.invoke()
+                                                Toast.makeText(
+                                                    this,
+                                                    getString(R.string.backup_import_done, count),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                    negativeText = getString(android.R.string.cancel),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
