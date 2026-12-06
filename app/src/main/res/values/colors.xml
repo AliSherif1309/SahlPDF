@@ -1,4 +1,15 @@
 <resources>
+    <color name="sahl_bg">#F7F5EE</color>
+    <color name="sahl_card">#FFFFFF</color>
+    <color name="sahl_surface_alt">#EFECE2</color>
+    <color name="sahl_text">#111C18</color>
+    <color name="sahl_sub">#5A6662</color>
+    <color name="sahl_divider">#E0DCD0</color>
+    <color name="sahl_emerald">#0B5D4B</color>
+    <color name="sahl_emerald_soft">#E4F1ED</color>
+    <color name="sahl_gold">#D4AF37</color>
+    <color name="sahl_danger">#C63D3D</color>
+    <color name="sahl_on_accent">#FFFFFF</color>
     <color name="reader_bg">#3A3F3C</color>
-    <color name="reader_bar">#E60B110F</color>
+    <color name="reader_bar">#E60F1715</color>
 </resources>

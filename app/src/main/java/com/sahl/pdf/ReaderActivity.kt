@@ -1,8 +1,8 @@
 package com.sahl.pdf
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,7 +36,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import io.legere.pdfiumandroid.PdfPasswordException
@@ -66,9 +65,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private lateinit var pageLabel: TextView
     private lateinit var pagePill: TextView
     private lateinit var selectionBar: LinearLayout
-    private lateinit var seek: SeekBar
-    private lateinit var navBackBtn: TextView
-    private lateinit var navFwdBtn: TextView
+    private lateinit var seek: SahlUi.SahlSlider
+    private lateinit var navBackBtn: ImageView
+    private lateinit var navFwdBtn: ImageView
     private lateinit var progress: ProgressBar
 
     private var doc: PdfDoc? = null
@@ -116,7 +115,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private var pendingSignature: Library.SavedSignature? = null
     private var pendingStampText: String? = null
-    private var pendingStampColor: Int = 0xFF0E6B4E.toInt()
+    private var pendingStampColor: Int = 0xFF0B5D4B.toInt()
     private var pendingProtectPassword: String? = null
 
     private lateinit var reflowOverlay: LinearLayout
@@ -126,7 +125,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private var reflowTextSp = 17f
 
     private lateinit var ttsBar: LinearLayout
-    private lateinit var ttsPlayBtn: TextView
+    private lateinit var ttsPlayBtn: ImageView
     private lateinit var ttsSpeedBtn: TextView
     private lateinit var ttsStatus: TextView
     private var tts: TextToSpeech? = null
@@ -157,6 +156,11 @@ class ReaderActivity : Activity(), PdfView.Listener {
         buildUi()
         applyPrefs()
         open(null)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.reconfigureOpenDialogs()
     }
 
     override fun onResume() {
@@ -219,25 +223,29 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private fun dp(v: Number) = Ui.dp(this, v)
 
-    private fun icon(res: Int, desc: Int, click: (View) -> Unit) = ImageView(this).apply {
-        setImageResource(res)
-        contentDescription = getString(desc)
-        setColorFilter(Color.WHITE)
-        setPadding(dp(10), dp(10), dp(10), dp(10))
-        Ui.focusable(this, Color.TRANSPARENT, dp(22).toFloat(), Color.parseColor("#F5C84C"))
-        setOnClickListener(click)
-        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-    }
+    private fun icon(res: Int, desc: Int, click: (View) -> Unit) = SahlUi.iconButton(
+        this,
+        res,
+        getString(desc),
+        Color.WHITE,
+        Color.TRANSPARENT,
+        sizeDp = 44,
+        iconPaddingDp = 10,
+        radiusDp = 22,
+        click = click,
+    )
 
-    private fun smallTextBtn(label: String, click: (View) -> Unit) = TextView(this).apply {
-        text = label
-        setTextColor(Color.WHITE)
-        textSize = 18f
-        gravity = Gravity.CENTER
-        Ui.focusable(this, Color.TRANSPARENT, dp(18).toFloat(), Color.parseColor("#F5C84C"))
-        setOnClickListener(click)
-        layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-    }
+    private fun barIcon(res: Int, desc: Int, bgColor: Int = Color.TRANSPARENT, click: (View) -> Unit) = SahlUi.iconButton(
+        this,
+        res,
+        getString(desc),
+        Color.WHITE,
+        bgColor,
+        sizeDp = 40,
+        iconPaddingDp = 9,
+        radiusDp = 16,
+        click = click,
+    )
 
     private fun buildUi() {
         val barColor = getColor(R.color.reader_bar)
@@ -265,7 +273,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             text = name.removeSuffix(".pdf").removeSuffix(".PDF")
             setTextColor(Color.WHITE)
             textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(4), 0, dp(4), 0)
@@ -292,8 +300,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
         searchInput = EditText(this).apply {
             hint = getString(R.string.search_hint)
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#9AA3AB"))
+            setHintTextColor(Color.parseColor("#97A7A1"))
             textSize = 15f
+            SahlUi.applyFont(this)
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(10).toFloat())
@@ -306,13 +315,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
         searchCount = TextView(this).apply {
             setTextColor(Color.parseColor("#D8E0DC"))
             textSize = 13f
+            SahlUi.applyFont(this)
             setPadding(dp(8), dp(6), dp(6), dp(6))
             setOnClickListener { showSearchResultsSheet() }
         }
         searchBar.addView(searchCount)
-        searchBar.addView(smallTextBtn("☰") { showSearchResultsSheet() })
-        searchBar.addView(smallTextBtn("▲") { stepSearch(-1) })
-        searchBar.addView(smallTextBtn("▼") { stepSearch(1) })
+        searchBar.addView(barIcon(R.drawable.ic_list, R.string.search_results_list) { showSearchResultsSheet() })
+        searchBar.addView(barIcon(R.drawable.ic_arrow_up, R.string.prev_match) { stepSearch(-1) })
+        searchBar.addView(barIcon(R.drawable.ic_arrow_down, R.string.next_match) { stepSearch(1) })
         searchBar.addView(icon(R.drawable.ic_close, android.R.string.cancel) { closeSearch() })
         topContainer.addView(searchBar, LinearLayout.LayoutParams(-1, -2))
 
@@ -329,20 +339,22 @@ class ReaderActivity : Activity(), PdfView.Listener {
             gravity = Gravity.CENTER_VERTICAL
         }
         pageLabel = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            SahlUi.applyFont(this, bold = true)
             minWidth = dp(92)
-            Ui.focusable(this, Color.TRANSPARENT, dp(12).toFloat(), Color.parseColor("#F5C84C"))
+            Ui.focusable(this, Color.TRANSPARENT, dp(12).toFloat(), Color.parseColor("#E2C25B"))
             setPadding(dp(6), dp(6), dp(6), dp(6))
             setOnClickListener { askPage() }
         }
         seekRow.addView(pageLabel)
-        seek = SeekBar(this).apply {
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
-                    if (fromUser) { pdfView.goTo(p); updateLabel(p) }
+        seek = SahlUi.SahlSlider(this).apply {
+            setOnChangeListener(object : SahlUi.SahlSlider.OnChangeListener {
+                override fun onProgressChanged(progress: Int, fromUser: Boolean) {
+                    if (fromUser) { pdfView.goTo(progress); updateLabel(progress) }
                 }
-                override fun onStartTrackingTouch(s: SeekBar) { seekStartPage = pdfView.page }
-                override fun onStopTrackingTouch(s: SeekBar) {
+                override fun onStartTracking() { seekStartPage = pdfView.page }
+                override fun onStopTracking() {
                     val from = seekStartPage
                     seekStartPage = -1
                     if (from >= 0 && from != pdfView.page) {
@@ -357,36 +369,34 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), 0)
+            setPadding(dp(2), dp(2), dp(2), 0)
         }
-        fun navBtn(symbol: String, descRes: Int, click: () -> Unit) = TextView(this).apply {
-            text = symbol
-            contentDescription = getString(descRes)
-            setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            Ui.focusable(this, Color.parseColor("#1FFFFFFF"), dp(14).toFloat(), Color.parseColor("#F5C84C"))
-            setPadding(dp(14), dp(4), dp(14), dp(4))
-            setOnClickListener { click() }
-        }
-        navBackBtn = navBtn("↩", R.string.jump_back) { jumpHistoryBack() }
-        navFwdBtn = navBtn("↪", R.string.jump_forward) { jumpHistoryForward() }
-        navRow.addView(navBackBtn, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(8) })
-        navRow.addView(navFwdBtn, LinearLayout.LayoutParams(-2, dp(34)))
+        fun navIconBtn(res: Int, descRes: Int, click: () -> Unit) = SahlUi.iconButton(
+            this,
+            res,
+            getString(descRes),
+            Color.WHITE,
+            Color.parseColor("#1FFFFFFF"),
+            sizeDp = 42,
+            iconPaddingDp = 8,
+            radiusDp = 14,
+        ) { click() }
+        navBackBtn = navIconBtn(R.drawable.ic_undo, R.string.jump_back) { jumpHistoryBack() }
+        navFwdBtn = navIconBtn(R.drawable.ic_redo, R.string.jump_forward) { jumpHistoryForward() }
+        navRow.addView(navBackBtn, LinearLayout.LayoutParams(dp(44), dp(34)).apply { marginEnd = dp(8) })
+        navRow.addView(navFwdBtn, LinearLayout.LayoutParams(dp(44), dp(34)))
         navRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        navRow.addView(navBtn("‹", R.string.prev_page) { stepOnePage(-1) },
-            LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(8) })
-        navRow.addView(navBtn("›", R.string.next_page) { stepOnePage(1) },
-            LinearLayout.LayoutParams(-2, dp(34)))
+        navRow.addView(navIconBtn(R.drawable.ic_chevron_prev, R.string.prev_page) { stepOnePage(-1) },
+            LinearLayout.LayoutParams(dp(44), dp(34)).apply { marginEnd = dp(8) })
+        navRow.addView(navIconBtn(R.drawable.ic_chevron_next, R.string.next_page) { stepOnePage(1) },
+            LinearLayout.LayoutParams(dp(44), dp(34)))
         bottomBar.addView(navRow)
         updateNavButtons()
 
         root.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         bottomBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncChromeInsets() }
 
-        pagePill = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 13f
-            background = Ui.rounded(Color.parseColor("#CC0B110F"), dp(14).toFloat())
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+        pagePill = SahlUi.statusPill(this, "", Color.parseColor("#CC0F1715"), Color.WHITE).apply {
             alpha = 0f
         }
         root.addView(pagePill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
@@ -406,7 +416,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         selectionBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            background = Ui.rounded(Color.parseColor("#EB0B110F"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
+            background = Ui.rounded(Color.parseColor("#EB0F1715"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
             setPadding(dp(10), dp(6), dp(10), dp(4))
             visibility = View.GONE
         }
@@ -446,9 +456,11 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }
         fun selBtn(label: Int, click: () -> Unit) = TextView(this).apply {
             text = getString(label)
-            setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(10), dp(6), dp(10), dp(6))
-            Ui.focusable(this, Color.TRANSPARENT, dp(16).toFloat(), Color.parseColor("#F5C84C"))
+            Ui.focusable(this, Color.TRANSPARENT, dp(16).toFloat(), Color.parseColor("#E2C25B"))
             setOnClickListener { click() }
         }
         btns.addView(selBtn(R.string.copy) { copySelection() })
@@ -494,11 +506,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
         layoutBehindSystemBars()
     }
 
-    @Suppress("DEPRECATION")
     private fun layoutBehindSystemBars() {
-        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        else window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        SahlCore.enableEdgeToEdge(this, darkBars = true)
     }
 
     private fun syncChromeInsets() {
@@ -711,28 +720,33 @@ class ReaderActivity : Activity(), PdfView.Listener {
     }
 
     private fun askPassword(wrong: Boolean) {
-        val input = EditText(this).apply {
-            hint = getString(R.string.password_hint)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.password_title)
-            .apply { if (wrong) setMessage(R.string.wrong_password) }
-            .setView(box)
-            .setPositiveButton(R.string.open) { _, _ -> open(input.text.toString()) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> finish() }
-            .setOnCancelListener { finish() }
-            .show()
+        val input = SahlUi.styledInput(
+            this,
+            getString(R.string.password_hint),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.password_title),
+            message = if (wrong) getString(R.string.wrong_password) else null,
+            content = input,
+            positiveText = getString(R.string.open),
+            onPositive = { open(input.text.toString()) },
+            negativeText = getString(android.R.string.cancel),
+            onNegative = { finish() },
+            onCancel = { finish() },
+        )
     }
 
     private fun fail(msg: Int, detail: String = "") {
         val text = if (detail.isBlank()) getString(msg) else "${getString(msg)}\n\n($detail)"
-        AlertDialog.Builder(this)
-            .setMessage(text)
-            .setPositiveButton(android.R.string.ok) { _, _ -> finish() }
-            .setOnCancelListener { finish() }
-            .show()
+        SahlUi.sahlDialog(
+            activity = this,
+            message = text,
+            positiveText = getString(android.R.string.ok),
+            onPositive = { finish() },
+            onCancel = { finish() },
+        )
     }
 
     // ---- search ------------------------------------------------------------------------
@@ -806,29 +820,33 @@ class ReaderActivity : Activity(), PdfView.Listener {
             Toast.makeText(this, R.string.no_bookmarks, Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = list.map { getString(R.string.page_of, it.page + 1, pdfView.pageCount) }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(R.string.bookmarks)
-            .setItems(labels) { _, which -> jumpToPage(list[which].page) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.bookmarks),
+            items = list.map { bm ->
+                SahlUi.SheetItem(getString(R.string.page_of, bm.page + 1, pdfView.pageCount)) {
+                    jumpToPage(bm.page)
+                }
+            },
+        )
     }
 
     private fun toggleNight() {
-        val labels = arrayOf(
+        val labels = listOf(
             getString(R.string.theme_light),
             getString(R.string.theme_night),
             getString(R.string.theme_sepia),
             getString(R.string.theme_emerald),
         )
         val cur = pdfView.readingTheme.ordinal
-        AlertDialog.Builder(this)
-            .setTitle(R.string.reading_theme)
-            .setSingleChoiceItems(labels, cur) { dlg, which ->
-                applyReadingTheme(PdfView.ReadingTheme.entries[which])
-                dlg.dismiss()
-            }
-            .show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.reading_theme),
+            selectedIndex = cur,
+            items = labels.mapIndexed { which, lbl ->
+                SahlUi.SheetItem(lbl) { applyReadingTheme(PdfView.ReadingTheme.entries[which]) }
+            },
+        )
     }
 
     private fun showContents() {
@@ -836,55 +854,68 @@ class ReaderActivity : Activity(), PdfView.Listener {
         renderer.call({ d.toc() }) { r ->
             val items = r.getOrDefault(emptyList())
             if (items.isEmpty()) { Toast.makeText(this, R.string.no_contents, Toast.LENGTH_SHORT).show(); return@call }
-            val labels = items.map { "\u2003".repeat(it.depth) + it.title + "  ·  " + (it.page + 1) }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle(R.string.contents)
-                .setItems(labels) { _, which -> jumpToPage(items[which].page) }
-                .show()
+            SahlUi.sahlChoiceSheet(
+                activity = this,
+                title = getString(R.string.contents),
+                items = items.map { entry ->
+                    val label = "\u2003".repeat(entry.depth) + entry.title + "  ·  " + (entry.page + 1)
+                    SahlUi.SheetItem(label) { jumpToPage(entry.page) }
+                },
+            )
         }
     }
 
     private fun askPage() {
         val n = pdfView.pageCount
         if (n == 0) return
-        val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            hint = getString(R.string.page_number_hint, n)
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.go_to_page)
-            .setView(box)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val p = input.text.toString().toIntOrNull() ?: return@setPositiveButton
+        val input = SahlUi.styledInput(
+            this,
+            getString(R.string.page_number_hint, n),
+            InputType.TYPE_CLASS_NUMBER,
+        )
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.go_to_page),
+            content = input,
+            positiveText = getString(android.R.string.ok),
+            onPositive = {
+                val p = input.text.toString().toIntOrNull() ?: return@sahlDialog
                 jumpToPage((p - 1).coerceIn(0, n - 1))
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun chooseFlowMode() {
-        val labels = arrayOf(getString(R.string.mode_vertical), getString(R.string.mode_ltr), getString(R.string.mode_rtl))
+        val labels = listOf(getString(R.string.mode_vertical), getString(R.string.mode_ltr), getString(R.string.mode_rtl))
         val cur = prefs.getInt(SettingsActivity.FLOW_MODE, 0).coerceIn(0, 2)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.reading_mode)
-            .setSingleChoiceItems(labels, cur) { dlg, which ->
-                prefs.edit().putInt(SettingsActivity.FLOW_MODE, which).apply()
-                pdfView.flowMode = FlowMode.entries[which]
-                dlg.dismiss()
-            }.show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.reading_mode),
+            selectedIndex = cur,
+            items = labels.mapIndexed { which, lbl ->
+                SahlUi.SheetItem(lbl) {
+                    prefs.edit().putInt(SettingsActivity.FLOW_MODE, which).apply()
+                    pdfView.flowMode = FlowMode.entries[which]
+                }
+            },
+        )
     }
 
     private fun chooseFitMode() {
-        val labels = arrayOf(getString(R.string.fit_width), getString(R.string.fit_page))
+        val labels = listOf(getString(R.string.fit_width), getString(R.string.fit_page))
         val cur = prefs.getInt(SettingsActivity.FIT_MODE, 0).coerceIn(0, 1)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.fit_mode)
-            .setSingleChoiceItems(labels, cur) { dlg, which ->
-                prefs.edit().putInt(SettingsActivity.FIT_MODE, which).apply()
-                pdfView.fitMode = FitMode.entries[which]
-                dlg.dismiss()
-            }.show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.fit_mode),
+            selectedIndex = cur,
+            items = labels.mapIndexed { which, lbl ->
+                SahlUi.SheetItem(lbl) {
+                    prefs.edit().putInt(SettingsActivity.FIT_MODE, which).apply()
+                    pdfView.fitMode = FitMode.entries[which]
+                }
+            },
+        )
     }
 
     private fun toggleTwoPage() {
@@ -898,39 +929,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
     }
 
     private fun showMenu(@Suppress("UNUSED_PARAMETER") anchor: View) {
-        val pal = Palette(this)
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        var dlg: AlertDialog? = null
-
+        val items = ArrayList<SahlUi.SheetItem>()
         fun addRow(labelRes: Int, checked: Boolean? = null, action: () -> Unit) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                Ui.focusable(this, 0, dp(14).toFloat(), pal.gold)
-                setOnClickListener { dlg?.dismiss(); action() }
-            }
-            row.addView(TextView(this).apply {
-                text = getString(labelRes)
-                textSize = 15.5f
-                setTextColor(pal.text)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            if (checked != null) {
-                row.addView(TextView(this).apply {
-                    text = if (checked) "✓" else ""
-                    textSize = 13f
-                    typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    background = Ui.rounded(if (checked) pal.accent else pal.card, dp(10).toFloat(), dp(1), pal.divider)
-                }, LinearLayout.LayoutParams(dp(24), dp(24)))
-            }
-            listBox.addView(row)
+            items += SahlUi.SheetItem(getString(labelRes), checked = checked, onClick = action)
         }
 
         addRow(R.string.go_to_page) { askPage() }
@@ -976,33 +977,35 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }
         addRow(R.string.settings_title) { startActivity(Intent(this, SettingsActivity::class.java)) }
 
-        val scroll = android.widget.ScrollView(this).apply { addView(listBox) }
-        card.addView(scroll)
-        dlg = AlertDialog.Builder(this).setView(card).create()
-        dlg.show()
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.tv_menu),
+            items = items,
+        )
     }
 
     private fun startExportAnnotated() {
-        val opts = arrayOf(
+        val opts = listOf(
             getString(R.string.save_annotated_embedded),
             getString(R.string.save_annotated_flattened),
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.save_annotated)
-            .setItems(opts) { _, which ->
-                val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
-                val suffix = if (which == 0) "-annotated-editable.pdf" else "-annotated.pdf"
-                val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("application/pdf")
-                    .putExtra(Intent.EXTRA_TITLE, "$base$suffix")
-                try { startActivityForResult(i, if (which == 0) 46 else 44) } catch (_: Exception) {
-                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.save_annotated),
+            items = opts.mapIndexed { which, lbl ->
+                SahlUi.SheetItem(lbl) {
+                    val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
+                    val suffix = if (which == 0) "-annotated-editable.pdf" else "-annotated.pdf"
+                    val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/pdf")
+                        .putExtra(Intent.EXTRA_TITLE, "$base$suffix")
+                    try { startActivityForResult(i, if (which == 0) 46 else 44) } catch (_: Exception) {
+                        Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+        )
     }
 
     @Deprecated("Deprecated in Java")
@@ -1128,11 +1131,11 @@ class ReaderActivity : Activity(), PdfView.Listener {
             R.string.toolbars to { setBars(!barsShown) },
             R.string.settings_title to { startActivity(Intent(this, SettingsActivity::class.java)) },
         )
-        val labels = items.map { getString(it.first) }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(R.string.tv_menu)
-            .setItems(labels) { _, which -> items[which].second() }
-            .show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.tv_menu),
+            items = items.map { (res, action) -> SahlUi.SheetItem(getString(res), onClick = action) },
+        )
     }
 
     private fun copyText(text: String) {
@@ -1164,26 +1167,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private fun showNoteEditor(titleRes: Int, quote: String, initialNote: String, onSave: (String) -> Unit) {
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-
-        val card = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(20), dp(18), dp(20), dp(16))
         }
-        card.addView(TextView(this).apply {
-            text = getString(titleRes)
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(pal.text)
-            setPadding(0, 0, 0, dp(10))
-        })
 
         if (quote.isNotBlank()) {
             val quoteBox = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                background = Ui.rounded(pal.card, dp(14).toFloat())
+                background = Ui.rounded(pal.surfaceAlt, dp(14).toFloat())
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
             quoteBox.addView(View(this).apply {
@@ -1193,25 +1184,26 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 text = quote.take(220)
                 textSize = 13f
                 setTextColor(pal.sub)
+                SahlUi.applyFont(this)
                 maxLines = 3
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, -2, 1f))
-            card.addView(quoteBox, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+            content.addView(quoteBox, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         }
 
         var boldOn = false
         var italicOn = false
         var formatting = false
         var ready = false
-        lateinit var bBtn: TextView
-        lateinit var iBtn: TextView
-        lateinit var bulletBtn: TextView
-        lateinit var checkBtn: TextView
+        lateinit var bBtn: ImageView
+        lateinit var iBtn: ImageView
+        lateinit var bulletBtn: ImageView
+        lateinit var checkBtn: ImageView
         lateinit var input: EditText
 
-        fun styleBtn(btn: TextView, active: Boolean) {
-            Ui.focusable(btn, if (active) pal.accent else pal.card, dp(12).toFloat(), pal.gold)
-            btn.setTextColor(if (active) Color.WHITE else pal.text)
+        fun styleFmtBtn(btn: ImageView, active: Boolean) {
+            Ui.focusable(btn, if (active) pal.accent else pal.surfaceAlt, dp(12).toFloat(), pal.gold)
+            btn.setColorFilter(if (active) pal.onAccent else pal.text)
         }
 
         fun currentLineStartsWith(prefix: String): Boolean {
@@ -1223,10 +1215,10 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         fun updateFmtButtons() {
             if (!ready) return
-            styleBtn(bBtn, boldOn)
-            styleBtn(iBtn, italicOn)
-            styleBtn(bulletBtn, currentLineStartsWith("• "))
-            styleBtn(checkBtn, currentLineStartsWith("☐ ") || currentLineStartsWith("☑ "))
+            styleFmtBtn(bBtn, boldOn)
+            styleFmtBtn(iBtn, italicOn)
+            styleFmtBtn(bulletBtn, currentLineStartsWith("\u2022 "))
+            styleFmtBtn(checkBtn, currentLineStartsWith("\u2610 ") || currentLineStartsWith("\u2611 "))
         }
 
         fun hasStyleAt(start: Int, end: Int, style: Int): Boolean {
@@ -1256,12 +1248,13 @@ class ReaderActivity : Activity(), PdfView.Listener {
             setTextColor(pal.text)
             setHintTextColor(pal.sub)
             textSize = 15f
+            SahlUi.applyFont(this)
             gravity = Gravity.TOP or Gravity.START
             minLines = 5
             maxLines = 10
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             isSingleLine = false
-            background = Ui.rounded(pal.card, dp(16).toFloat(), dp(1), pal.divider)
+            background = Ui.rounded(pal.surfaceAlt, dp(16).toFloat(), dp(1), pal.divider)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1294,21 +1287,17 @@ class ReaderActivity : Activity(), PdfView.Listener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(8))
         }
-        fun fmtBtn(label: String, bold: Boolean = false, italic: Boolean = false, click: () -> Unit) = TextView(this).apply {
-            text = label
-            textSize = 14f
-            setTextColor(pal.text)
-            typeface = when {
-                bold -> Typeface.DEFAULT_BOLD
-                italic -> Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
-                else -> Typeface.DEFAULT
-            }
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            Ui.focusable(this, pal.card, dp(12).toFloat(), pal.gold)
-            setOnClickListener { click() }
-        }
-        bBtn = fmtBtn("B", bold = true) {
+        fun fmtIconBtn(res: Int, descRes: Int, click: () -> Unit) = SahlUi.iconButton(
+            this,
+            res,
+            getString(descRes),
+            pal.text,
+            pal.surfaceAlt,
+            sizeDp = 38,
+            iconPaddingDp = 8,
+            radiusDp = 12,
+        ) { click() }
+        bBtn = fmtIconBtn(R.drawable.ic_format_bold, R.string.format_bold) {
             if (input.selectionStart != input.selectionEnd) {
                 NoteFormat.toggleStyle(input, Typeface.BOLD)
                 boldOn = hasStyleAt(input.selectionStart, input.selectionEnd, Typeface.BOLD)
@@ -1317,7 +1306,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }
             updateFmtButtons()
         }
-        iBtn = fmtBtn("I", italic = true) {
+        iBtn = fmtIconBtn(R.drawable.ic_format_italic, R.string.format_italic) {
             if (input.selectionStart != input.selectionEnd) {
                 NoteFormat.toggleStyle(input, Typeface.ITALIC)
                 italicOn = hasStyleAt(input.selectionStart, input.selectionEnd, Typeface.ITALIC)
@@ -1326,49 +1315,31 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }
             updateFmtButtons()
         }
-        bulletBtn = fmtBtn("•") {
-            NoteFormat.toggleLinePrefix(input, "• ")
+        bulletBtn = fmtIconBtn(R.drawable.ic_format_bullet, R.string.format_bullet) {
+            NoteFormat.toggleLinePrefix(input, "\u2022 ")
             updateFmtButtons()
         }
-        checkBtn = fmtBtn("☐") {
-            NoteFormat.toggleLinePrefix(input, "☐ ")
+        checkBtn = fmtIconBtn(R.drawable.ic_format_checklist, R.string.format_checklist) {
+            NoteFormat.toggleLinePrefix(input, "\u2610 ")
             updateFmtButtons()
         }
-        fmtBar.addView(bBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        fmtBar.addView(iBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        fmtBar.addView(bulletBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        fmtBar.addView(checkBtn)
+        fmtBar.addView(bBtn, LinearLayout.LayoutParams(dp(40), dp(36)).apply { marginEnd = dp(6) })
+        fmtBar.addView(iBtn, LinearLayout.LayoutParams(dp(40), dp(36)).apply { marginEnd = dp(6) })
+        fmtBar.addView(bulletBtn, LinearLayout.LayoutParams(dp(40), dp(36)).apply { marginEnd = dp(6) })
+        fmtBar.addView(checkBtn, LinearLayout.LayoutParams(dp(40), dp(36)))
         ready = true
         updateFmtButtons()
-        card.addView(fmtBar)
-        card.addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+        content.addView(fmtBar)
+        content.addView(input, LinearLayout.LayoutParams(-1, -2))
 
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        btnRow.addView(TextView(this).apply {
-            text = getString(android.R.string.cancel)
-            setTextColor(pal.sub); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            setOnClickListener { dlg.dismiss() }
-        })
-        btnRow.addView(TextView(this).apply {
-            text = getString(android.R.string.ok)
-            setTextColor(Color.WHITE); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-            Ui.focusable(this, pal.accent, dp(14).toFloat(), pal.gold)
-            setOnClickListener {
-                onSave(NoteFormat.encode(input.text))
-                dlg.dismiss()
-            }
-        }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
-        card.addView(btnRow)
-
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), -2)
-        dlg.show()
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(titleRes),
+            content = content,
+            positiveText = getString(android.R.string.ok),
+            onPositive = { onSave(NoteFormat.encode(input.text)) },
+            negativeText = getString(android.R.string.cancel),
+        )
         input.requestFocus()
     }
 
@@ -1390,76 +1361,55 @@ class ReaderActivity : Activity(), PdfView.Listener {
             return
         }
         items.sortBy { it.page }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.notes_title)
-            .setItems(items.map { it.label }.toTypedArray()) { _, which ->
-                val item = items[which]
-                jumpToPage(item.page)
-                item.embedded?.let { onEmbeddedAnnotationTap(it) }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.notes_title),
+            items = items.map { item ->
+                SahlUi.SheetItem(item.label) {
+                    jumpToPage(item.page)
+                    item.embedded?.let { onEmbeddedAnnotationTap(it) }
+                }
+            },
+        )
     }
 
     override fun onEmbeddedAnnotationTap(entry: EmbeddedAnnotation) {
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(20), dp(18), dp(20), dp(16))
-        }
         val titleParts = ArrayList<String>()
         titleParts += getString(R.string.note)
         titleParts += getString(R.string.page_short, entry.page + 1, pdfView.pageCount)
         if (entry.author.isNotBlank()) titleParts += entry.author
-        card.addView(TextView(this).apply {
-            text = titleParts.joinToString(" · ")
-            textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(pal.gold)
-            setPadding(0, 0, 0, dp(10))
-        })
 
         val displayBody = entry.contents.ifBlank { entry.snippet }.ifBlank { entry.subtype }
-        val bodyBox = android.widget.ScrollView(this).apply {
-            background = Ui.rounded(pal.card, dp(16).toFloat(), dp(1), pal.divider)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            addView(TextView(this@ReaderActivity).apply {
-                text = displayBody
-                textSize = 16.5f
-                setTextColor(pal.text)
-                setTextIsSelectable(true)
-                setLineSpacing(dp(4).toFloat(), 1f)
-            })
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        card.addView(bodyBox, LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = dp(14)
-        })
+        content.addView(TextView(this).apply {
+            text = displayBody
+            textSize = 16f
+            setTextColor(pal.text)
+            SahlUi.applyFont(this)
+            setTextIsSelectable(true)
+            setLineSpacing(dp(4).toFloat(), 1f)
+            background = Ui.rounded(pal.surfaceAlt, dp(16).toFloat(), dp(1), pal.divider)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
+        var dlgRef: android.app.Dialog? = null
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        fun btn(labelRes: Int, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
-            text = getString(labelRes)
-            setTextColor(fg); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
-            setOnClickListener { click() }
-        }
         val copyText = entry.contents.ifBlank { entry.snippet }
         if (copyText.isNotBlank()) {
-            actions.addView(btn(R.string.copy, pal.card, pal.text) {
+            actions.addView(SahlUi.pillButton(this, getString(R.string.copy), pal.surfaceAlt, pal.text) {
                 val cm = getSystemService(android.content.ClipboardManager::class.java)
                 cm?.setPrimaryClip(android.content.ClipData.newPlainText("Note", copyText))
                 Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
             }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         }
-        actions.addView(btn(R.string.edit_note, pal.card, pal.text) {
-            dlg.dismiss()
+        actions.addView(SahlUi.pillButton(this, getString(R.string.edit_note), pal.surfaceAlt, pal.text) {
+            dlgRef?.dismiss()
             showNoteEditor(R.string.edit_note, "", entry.contents) { html ->
                 val plain = NoteFormat.decode(html).toString().trim()
                 withFormEditsFlushed {
@@ -1469,21 +1419,22 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 }
             }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        actions.addView(btn(R.string.delete, Color.parseColor("#B83B3B"), Color.WHITE) {
-            dlg.dismiss()
+        actions.addView(SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
+            dlgRef?.dismiss()
             withFormEditsFlushed {
                 applyEmbeddedEdit { os ->
                     EmbeddedAnnotations.deleteAnnotation(this, uri, docPassword, entry.page, entry.indexOnPage, os)
                 }
             }
-        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        actions.addView(btn(android.R.string.ok, pal.accent, Color.WHITE) { dlg.dismiss() })
-        card.addView(actions)
+        })
+        content.addView(actions)
 
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), -2)
-        dlg.show()
+        dlgRef = SahlUi.sahlDialog(
+            activity = this,
+            title = titleParts.joinToString(" · "),
+            content = content,
+            positiveText = getString(android.R.string.ok),
+        )
     }
 
     private fun isReadablePdfFile(file: File): Boolean {
@@ -1677,11 +1628,12 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 val bytes = this@ReaderActivity.size
                 if (bytes > 0) add(getString(R.string.info_size) + ": " + Formatter.formatShortFileSize(this@ReaderActivity, bytes))
             }
-            AlertDialog.Builder(this)
-                .setTitle(R.string.doc_info)
-                .setMessage(lines.joinToString("\n"))
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
+            SahlUi.sahlDialog(
+                activity = this,
+                title = getString(R.string.doc_info),
+                message = lines.joinToString("\n"),
+                positiveText = getString(android.R.string.ok),
+            )
         }
     }
 
@@ -1698,7 +1650,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }
     }
 
-    private fun seekTracking() = seek.isPressed
+    private fun seekTracking() = seek.isTracking
 
     override fun onTap() {
         if (searchOpen) return
@@ -1709,12 +1661,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
         if (link.destPage != null) {
             jumpToPage(link.destPage)
         } else if (link.uri != null) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.open_link)
-                .setMessage(link.uri)
-                .setPositiveButton(R.string.open) { _, _ -> startSafely(Intent(Intent.ACTION_VIEW, Uri.parse(link.uri))) }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
+            SahlUi.sahlDialog(
+                activity = this,
+                title = getString(R.string.open_link),
+                message = link.uri,
+                positiveText = getString(R.string.open),
+                onPositive = { startSafely(Intent(Intent.ACTION_VIEW, Uri.parse(link.uri))) },
+                negativeText = getString(android.R.string.cancel),
+            )
         }
     }
 
@@ -1730,38 +1684,34 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onAnnotationTap(entry: Library.AnnotationEntry) {
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         var current = entry
+        var dlgRef: android.app.Dialog? = null
 
-        val card = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(18), dp(16), dp(18), dp(14))
         }
-        card.addView(TextView(this).apply {
-            text = getString(R.string.page_of, entry.page + 1, pdfView.pageCount)
-            textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.gold)
-            setPadding(0, 0, 0, dp(8))
-        })
         if (entry.text.isNotBlank()) {
-            card.addView(TextView(this).apply {
+            content.addView(TextView(this).apply {
                 text = entry.text
-                textSize = 13.5f; setTextColor(pal.sub)
-                maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
-                background = Ui.rounded(pal.card, dp(12).toFloat())
+                textSize = 13.5f
+                setTextColor(pal.sub)
+                SahlUi.applyFont(this)
+                maxLines = 3
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                background = Ui.rounded(pal.surfaceAlt, dp(12).toFloat())
                 setPadding(dp(12), dp(8), dp(12), dp(8))
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
         if (entry.note.isNotBlank()) {
-            card.addView(TextView(this).apply {
+            content.addView(TextView(this).apply {
                 text = NoteFormat.decode(entry.note)
-                textSize = 15f; setTextColor(pal.text)
+                textSize = 15f
+                setTextColor(pal.text)
+                SahlUi.applyFont(this)
                 setPadding(dp(4), dp(2), dp(4), dp(10))
             })
         }
 
-        // Row 1: Xodo-style vivid color palette
         val paletteColors = intArrayOf(
             0xFFFFF04D.toInt(), // Yellow
             0xFF5CE6FF.toInt(), // Cyan
@@ -1794,9 +1744,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
             colorRow.addView(dot, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
         }
         refreshPalette()
-        card.addView(colorRow)
+        content.addView(colorRow)
 
-        // Row 2: Style switcher (Highlight / Underline / Strike / Squiggly) for non-sticky markups
         if (entry.style != "sticky") {
             val styles = listOf(
                 "highlight" to R.string.highlight,
@@ -1808,8 +1757,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
             fun refreshStyles() {
                 for ((st, tv) in styleViews) {
                     val on = current.style == st
-                    Ui.focusable(tv, if (on) pal.accent else pal.card, dp(12).toFloat(), pal.gold)
-                    tv.setTextColor(if (on) Color.WHITE else pal.text)
+                    Ui.focusable(tv, if (on) pal.accent else pal.surfaceAlt, dp(12).toFloat(), pal.gold)
+                    tv.setTextColor(if (on) pal.onAccent else pal.text)
                 }
             }
             val styleRow = LinearLayout(this).apply {
@@ -1819,7 +1768,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
             for ((st, res) in styles) {
                 val tv = TextView(this).apply {
                     text = getString(res)
-                    textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+                    textSize = 12.5f
+                    SahlUi.applyFont(this, bold = true)
                     gravity = Gravity.CENTER
                     setPadding(dp(8), dp(7), dp(8), dp(7))
                     setOnClickListener {
@@ -1832,40 +1782,38 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 styleRow.addView(tv, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) })
             }
             refreshStyles()
-            card.addView(styleRow)
+            content.addView(styleRow)
         }
 
-        // Row 3: Quick actions (Note, Copy, Delete, OK)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-        fun btn(label: Int, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
-            text = getString(label); setTextColor(fg); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
-            setOnClickListener { click() }
-        }
-        row.addView(btn(R.string.delete, Color.parseColor("#B83B3B"), Color.WHITE) {
+        row.addView(SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
             Library.removeAnnotation(this, key, current.id)
             pdfView.setAnnotations(Library.annotations(this, key))
-            dlg.dismiss()
+            dlgRef?.dismiss()
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         if (entry.text.isNotBlank()) {
-            row.addView(btn(R.string.copy, pal.card, pal.text) { copyText(entry.text); dlg.dismiss() },
-                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            row.addView(SahlUi.pillButton(this, getString(R.string.copy), pal.surfaceAlt, pal.text) {
+                copyText(entry.text)
+                dlgRef?.dismiss()
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         }
-        row.addView(btn(R.string.edit_note, pal.card, pal.text) {
-            dlg.dismiss()
+        row.addView(SahlUi.pillButton(this, getString(R.string.edit_note), pal.surfaceAlt, pal.text) {
+            dlgRef?.dismiss()
             showNoteEditor(R.string.edit_note, current.text, current.note) { updated ->
                 Library.updateAnnotationNote(this, key, current.id, updated)
                 pdfView.setAnnotations(Library.annotations(this, key))
             }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        row.addView(btn(android.R.string.ok, pal.accent, Color.WHITE) { dlg.dismiss() })
-        card.addView(row)
+        row.addView(SahlUi.pillButton(this, getString(android.R.string.ok), pal.accent, pal.onAccent) {
+            dlgRef?.dismiss()
+        })
+        content.addView(row)
 
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), -2)
-        dlg.show()
+        dlgRef = SahlUi.sahlBottomSheet(
+            activity = this,
+            title = getString(R.string.page_of, entry.page + 1, pdfView.pageCount),
+            content = content,
+        )
     }
 
     // ---- Xodo-style annotate bar (Highlight, Pen, Marker, Shapes, Text, Sticky, Eraser, Colors)
@@ -1897,7 +1845,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         fun refreshAnnotateUi() {
             for ((m, tv) in toolBtns) {
                 val active = pdfView.toolMode == m
-                tv.background = Ui.rounded(if (active) Color.parseColor("#0E6B4E") else Color.parseColor("#22FFFFFF"), dp(14).toFloat())
+                tv.background = Ui.rounded(if (active) getColor(R.color.sahl_emerald) else Color.parseColor("#22FFFFFF"), dp(14).toFloat())
                 tv.setTextColor(Color.WHITE)
             }
             for (i in colorDots.indices) {
@@ -1909,7 +1857,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         fun toolBtn(mode: PdfView.ToolMode, label: Int) = TextView(this).apply {
             text = getString(label)
-            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(11), dp(6), dp(11), dp(6))
             setOnClickListener {
                 pdfView.toolMode = if (pdfView.toolMode == mode) PdfView.ToolMode.NONE else mode
@@ -1934,7 +1883,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
         toolsRow.addView(toolBtn(PdfView.ToolMode.STICKY, R.string.sticky_note), lp())
         toolsRow.addView(TextView(this).apply {
             text = getString(R.string.sign_tool)
-            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE)
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.WHITE)
             background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(14).toFloat())
             setPadding(dp(11), dp(6), dp(11), dp(6))
             setOnClickListener { showSignaturePicker() }
@@ -1943,7 +1894,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         toolsRow.addView(TextView(this).apply {
             text = getString(R.string.undo)
-            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE)
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.WHITE)
             background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(14).toFloat())
             setPadding(dp(11), dp(6), dp(11), dp(6))
             setOnClickListener { pdfView.setInks(Library.undoInk(this@ReaderActivity, key)) }
@@ -1965,7 +1918,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         toolsRow.addView(TextView(this).apply {
             text = getString(R.string.done)
-            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F5C84C"))
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.parseColor("#E2C25B"))
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { toggleAnnotateBar(forceClose = true) }
         })
@@ -2056,28 +2011,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun showSearchResultsSheet() {
         if (searchHits.isEmpty()) return
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        val hdr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
-        }
-        hdr.addView(TextView(this).apply {
-            text = getString(R.string.search_results, searchHits.size)
-            textSize = 17f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        hdr.addView(TextView(this).apply {
-            text = "✕"; textSize = 16f; setTextColor(pal.sub); setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener { dlg.dismiss() }
-        })
-        sheet.addView(hdr)
+        var dlgRef: android.app.Dialog? = null
 
         val listView = android.widget.ListView(this).apply {
             divider = null
@@ -2089,12 +2023,20 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     val row = (cv as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
                         orientation = LinearLayout.VERTICAL
                         setPadding(dp(12), dp(10), dp(12), dp(10))
-                        addView(TextView(context).apply { textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD })
-                        addView(TextView(context).apply { textSize = 14f; maxLines = 2; setPadding(0, dp(3), 0, 0) })
+                        addView(TextView(context).apply {
+                            textSize = 12.5f
+                            SahlUi.applyFont(this, bold = true)
+                        })
+                        addView(TextView(context).apply {
+                            textSize = 14f
+                            SahlUi.applyFont(this)
+                            maxLines = 2
+                            setPadding(0, dp(3), 0, 0)
+                        })
                     }
                     val hit = searchHits[pos]
                     val active = pos == searchIdx
-                    row.background = Ui.rounded(pal.card, dp(12).toFloat(), if (active) dp(2) else dp(1), if (active) pal.gold else pal.divider)
+                    row.background = Ui.rounded(pal.surfaceAlt, dp(12).toFloat(), if (active) dp(2) else dp(1), if (active) pal.gold else pal.divider)
                     (row.getChildAt(0) as TextView).apply {
                         setTextColor(pal.gold)
                         text = getString(R.string.page_of, hit.page + 1, pdfView.pageCount)
@@ -2104,7 +2046,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                         val snip = hit.snippet
                         if (snip.isNotEmpty() && hit.matchEnd > hit.matchStart && hit.matchEnd <= snip.length) {
                             val sp = SpannableString(snip)
-                            sp.setSpan(BackgroundColorSpan(0x66F5C84C), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sp.setSpan(BackgroundColorSpan(0x66E2C25B), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             sp.setSpan(ForegroundColorSpan(pal.text), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             sp.setSpan(StyleSpan(Typeface.BOLD), hit.matchStart, hit.matchEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             text = sp
@@ -2119,17 +2061,16 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 searchIdx = pos
                 searchCount.text = getString(R.string.search_count, searchIdx + 1, searchHits.size)
                 pdfView.setSearchResults(searchHits, searchIdx)
-                dlg.dismiss()
+                dlgRef?.dismiss()
             }
         }
-        sheet.addView(listView, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.52f).toInt()))
-        dlg.setContentView(sheet)
-        dlg.window?.apply {
-            setBackgroundDrawableResource(android.R.color.transparent)
-            setGravity(Gravity.BOTTOM)
-            setLayout(-1, -2)
-        }
-        dlg.show()
+        dlgRef = SahlUi.sahlBottomSheet(
+            activity = this,
+            title = getString(R.string.search_results, searchHits.size),
+            content = listView,
+            wrapInScroll = false,
+            maxHeightFraction = 0.54f,
+        )
     }
 
     // ---- Digital Signature Pad & Stamps ------------------------------------------------
@@ -2137,81 +2078,88 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun showSignaturePicker() {
         val pal = Palette(this)
         val saved = Library.savedSignatures(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        var dlgRef: android.app.Dialog? = null
 
-        val card = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        card.addView(TextView(this).apply {
-            text = getString(R.string.signature_pad)
-            textSize = 18f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
-            setPadding(0, 0, 0, dp(10))
-        })
 
-        fun itemRow(label: String, bg: Int = pal.card, fg: Int = pal.text, onClick: () -> Unit, onLong: (() -> Unit)? = null) = TextView(this).apply {
-            text = label; textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg)
+        fun itemRow(label: String, bg: Int = pal.surfaceAlt, fg: Int = pal.text, onClick: () -> Unit, onLong: (() -> Unit)? = null) = TextView(this).apply {
+            text = label
+            textSize = 14.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(fg)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
-            setOnClickListener { dlg.dismiss(); onClick() }
+            setOnClickListener { dlgRef?.dismiss(); onClick() }
             if (onLong != null) setOnLongClickListener { onLong(); true }
         }
 
         val lp = { LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) } }
-        card.addView(itemRow("+ " + getString(R.string.draw_signature), pal.accent, Color.WHITE, onClick = {
-            showSignaturePad()
-        }), lp())
+        content.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_add,
+                label = getString(R.string.draw_signature),
+                contentDesc = getString(R.string.draw_signature),
+                bgColor = pal.accent,
+                fgColor = pal.onAccent,
+            ) {
+                dlgRef?.dismiss()
+                showSignaturePad()
+            },
+            lp(),
+        )
 
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val stampsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        stampsRow.addView(itemRow(getString(R.string.stamp_date) + " ($today)", pal.card, pal.text, onClick = {
+        stampsRow.addView(itemRow(getString(R.string.stamp_date) + " ($today)", pal.surfaceAlt, pal.text, onClick = {
             pendingSignature = null
             pendingStampText = today
             pendingStampColor = 0xFF111C18.toInt()
             pdfView.toolMode = PdfView.ToolMode.SIGNATURE
             Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
         }), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        stampsRow.addView(itemRow(getString(R.string.stamp_approved), pal.card, pal.accent, onClick = {
+        stampsRow.addView(itemRow(getString(R.string.stamp_approved), pal.surfaceAlt, pal.accent, onClick = {
             pendingSignature = null
             pendingStampText = getString(R.string.stamp_approved)
-            pendingStampColor = 0xFF0E6B4E.toInt()
+            pendingStampColor = 0xFF0B5D4B.toInt()
             pdfView.toolMode = PdfView.ToolMode.SIGNATURE
             Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
         }), LinearLayout.LayoutParams(0, -2, 1f))
-        card.addView(stampsRow, lp())
+        content.addView(stampsRow, lp())
 
         if (saved.isNotEmpty()) {
-            card.addView(TextView(this).apply {
+            content.addView(TextView(this).apply {
                 text = getString(R.string.saved_signatures)
-                textSize = 12.5f; setTextColor(pal.sub); setPadding(dp(2), dp(4), 0, dp(6))
+                textSize = 12.5f
+                SahlUi.applyFont(this)
+                setTextColor(pal.sub)
+                setPadding(dp(2), dp(4), 0, dp(6))
             })
             for (sig in saved) {
-                card.addView(itemRow(sig.name, pal.card, pal.text, onClick = {
+                content.addView(itemRow(sig.name, pal.surfaceAlt, pal.text, onClick = {
                     pendingSignature = sig
                     pendingStampText = null
                     pdfView.toolMode = PdfView.ToolMode.SIGNATURE
                     Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
                 }, onLong = {
                     Library.removeSavedSignature(this, sig.id)
-                    dlg.dismiss()
+                    dlgRef?.dismiss()
                     showSignaturePicker()
                 }), lp())
             }
         }
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), -2)
-        dlg.show()
+        dlgRef = SahlUi.sahlBottomSheet(
+            activity = this,
+            title = getString(R.string.signature_pad),
+            content = content,
+        )
     }
 
     private fun showSignaturePad() {
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-
-        val inkColors = intArrayOf(0xFF111C18.toInt(), 0xFF1565C0.toInt(), 0xFF0E6B4E.toInt())
+        val inkColors = intArrayOf(0xFF111C18.toInt(), 0xFF1565C0.toInt(), 0xFF0B5D4B.toInt())
         var activeInk = inkColors[0]
         val rawStrokes = ArrayList<MutableList<Float>>()
         var curStroke: MutableList<Float>? = null
@@ -2240,6 +2188,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
                 when (ev.actionMasked) {
                     android.view.MotionEvent.ACTION_DOWN -> {
+                        parent?.requestDisallowInterceptTouchEvent(true)
                         val st = ArrayList<Float>().apply { add(ev.x); add(ev.y) }
                         rawStrokes += st
                         curStroke = st
@@ -2260,16 +2209,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }
         }
 
-        val card = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(22).toFloat(), dp(1), pal.divider)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        card.addView(TextView(this).apply {
-            text = getString(R.string.draw_signature)
-            textSize = 17f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
-            setPadding(0, 0, 0, dp(10))
-        })
 
         val colorRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2290,58 +2232,55 @@ class ReaderActivity : Activity(), PdfView.Listener {
             colorRow.addView(d, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(10) })
         }
         refreshDots()
-        card.addView(colorRow)
+        content.addView(colorRow)
 
         val padWrap = FrameLayout(this).apply {
             background = Ui.rounded(Color.WHITE, dp(14).toFloat(), dp(1), pal.divider)
             clipToOutline = true
             addView(padView, FrameLayout.LayoutParams(-1, dp(180)))
         }
-        card.addView(padWrap, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        content.addView(padWrap, LinearLayout.LayoutParams(-1, -2))
 
-        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-        fun pBtn(labelRes: Int, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
-            text = getString(labelRes); setTextColor(fg); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            Ui.focusable(this, bg, dp(12).toFloat(), pal.gold)
-            setOnClickListener { click() }
-        }
-        btns.addView(pBtn(R.string.clear, pal.card, pal.text) { rawStrokes.clear(); padView.invalidate() },
-            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
-        btns.addView(pBtn(R.string.save_and_place, pal.accent, Color.WHITE) {
-            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-            for (st in rawStrokes) {
-                for (k in 0 until st.size - 1 step 2) {
-                    minX = min(minX, st[k]); maxX = max(maxX, st[k])
-                    minY = min(minY, st[k + 1]); maxY = max(maxY, st[k + 1])
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.draw_signature),
+            content = content,
+            neutralText = getString(R.string.clear),
+            onNeutral = {
+                rawStrokes.clear()
+                padView.invalidate()
+                showSignaturePad()
+            },
+            positiveText = getString(R.string.save_and_place),
+            onPositive = {
+                var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+                var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                for (st in rawStrokes) {
+                    for (k in 0 until st.size - 1 step 2) {
+                        minX = min(minX, st[k]); maxX = max(maxX, st[k])
+                        minY = min(minY, st[k + 1]); maxY = max(maxY, st[k + 1])
+                    }
                 }
-            }
-            if (maxX <= minX || maxY <= minY) { dlg.dismiss(); return@pBtn }
-            val bw = max(1f, maxX - minX)
-            val bh = max(1f, maxY - minY)
-            val normStrokes = rawStrokes.map { st ->
-                val out = ArrayList<Float>(st.size)
-                for (k in 0 until st.size - 1 step 2) {
-                    out += ((st[k] - minX) / bw).coerceIn(0f, 1f)
-                    out += ((st[k + 1] - minY) / bh).coerceIn(0f, 1f)
+                if (maxX <= minX || maxY <= minY) return@sahlDialog
+                val bw = max(1f, maxX - minX)
+                val bh = max(1f, maxY - minY)
+                val normStrokes = rawStrokes.map { st ->
+                    val out = ArrayList<Float>(st.size)
+                    for (k in 0 until st.size - 1 step 2) {
+                        out += ((st[k] - minX) / bw).coerceIn(0f, 1f)
+                        out += ((st[k + 1] - minY) / bh).coerceIn(0f, 1f)
+                    }
+                    out
                 }
-                out
-            }
-            val label = getString(R.string.sign_tool) + " #" + (Library.savedSignatures(this).size + 1)
-            val savedSig = Library.addSavedSignature(this, label, activeInk, normStrokes)
-            pendingSignature = savedSig
-            pendingStampText = null
-            pdfView.toolMode = PdfView.ToolMode.SIGNATURE
-            dlg.dismiss()
-            Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
-        })
-        card.addView(btns)
-
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), -2)
-        dlg.show()
+                val label = getString(R.string.sign_tool) + " #" + (Library.savedSignatures(this).size + 1)
+                val savedSig = Library.addSavedSignature(this, label, activeInk, normStrokes)
+                pendingSignature = savedSig
+                pendingStampText = null
+                pdfView.toolMode = PdfView.ToolMode.SIGNATURE
+                Toast.makeText(this, R.string.tap_to_place_signature, Toast.LENGTH_SHORT).show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     override fun onSignaturePlaceTap(page: Int, nx: Float, ny: Float) {
@@ -2365,18 +2304,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onSignatureTap(sig: Library.SignaturePlacement) {
         val pal = Palette(this)
-        val dlg = android.app.Dialog(this)
-        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.rounded(pal.bg, dp(20).toFloat(), dp(1), pal.divider)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        card.addView(TextView(this).apply {
-            text = getString(R.string.resize_signature)
-            textSize = 16.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(pal.text)
-            setPadding(0, 0, 0, dp(12))
-        })
+        var dlgRef: android.app.Dialog? = null
         fun scaleSig(factor: Float) {
             val cur = Library.signatures(this, key).firstOrNull { it.id == sig.id } ?: return
             val cx = (cur.rect.left + cur.rect.right) / 2f
@@ -2388,23 +2316,39 @@ class ReaderActivity : Activity(), PdfView.Listener {
             pdfView.setSignatures(Library.updateSignatureRect(this, key, sig.id, NormRect(l, t, l + nw, t + nh)))
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        fun sBtn(label: String, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
-            text = label; setTextColor(fg); textSize = 14f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            Ui.focusable(this, bg, dp(12).toFloat(), pal.gold)
-            setOnClickListener { click() }
-        }
-        row.addView(sBtn("−", pal.card, pal.text) { scaleSig(0.85f) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        row.addView(sBtn("+", pal.card, pal.text) { scaleSig(1.18f) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        row.addView(sBtn(getString(R.string.delete), Color.parseColor("#B83B3B"), Color.WHITE) {
-            pdfView.setSignatures(Library.removeSignature(this, key, sig.id))
-            dlg.dismiss()
-        }, LinearLayout.LayoutParams(0, -2, 1.3f))
-        card.addView(row)
-        dlg.setContentView(card)
-        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.85f).toInt(), -2)
-        dlg.show()
+        row.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_remove,
+                contentDesc = getString(R.string.decrease_size),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { scaleSig(0.85f) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        row.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_add,
+                contentDesc = getString(R.string.increase_size),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { scaleSig(1.18f) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        row.addView(
+            SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
+                pdfView.setSignatures(Library.removeSignature(this, key, sig.id))
+                dlgRef?.dismiss()
+            },
+            LinearLayout.LayoutParams(0, -2, 1.3f),
+        )
+        dlgRef = SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.resize_signature),
+            content = row,
+            positiveText = getString(R.string.done),
+        )
     }
 
     override fun onSignatureMoved(id: String, rect: NormRect) {
@@ -2422,26 +2366,26 @@ class ReaderActivity : Activity(), PdfView.Listener {
             return
         }
         val current = formEditState.fields.firstOrNull { it.fieldName == field.fieldName } ?: field
-        val pal = Palette(this)
-        val input = EditText(this).apply {
-            setText(current.value)
-            setTextColor(pal.text)
-            setHintTextColor(pal.sub)
-            setSelection(text.length)
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.fill_field) + " · " + field.fieldName)
-            .setView(box)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
+        val input = SahlUi.styledInput(
+            this,
+            field.fieldName,
+            InputType.TYPE_CLASS_TEXT,
+            initialText = current.value,
+        )
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.fill_field) + " · " + field.fieldName,
+            content = input,
+            positiveText = getString(android.R.string.ok),
+            onPositive = {
                 val v = input.text.toString()
                 if (formEditState.recordEdit(field.fieldName, FormFieldEdit(textValue = v))) {
                     pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
                     scheduleFormFlush(immediate = false)
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun scheduleFormFlush(immediate: Boolean) {
@@ -2821,25 +2765,28 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }
         hdr.addView(icon(R.drawable.ic_back, R.string.app_name) { closeReflowMode() })
         reflowPageLabel = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(6), 0, dp(6), 0)
         }
         hdr.addView(reflowPageLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        hdr.addView(smallTextBtn("A−") {
+        hdr.addView(barIcon(R.drawable.ic_text_decrease, R.string.decrease_size) {
             reflowTextSp = (reflowTextSp - 2f).coerceAtLeast(13f)
             reflowText.setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
             prefs.edit().putFloat(SettingsActivity.REFLOW_TEXT_SP, reflowTextSp).apply()
         })
-        hdr.addView(smallTextBtn("A+") {
+        hdr.addView(barIcon(R.drawable.ic_text_increase, R.string.increase_size) {
             reflowTextSp = (reflowTextSp + 2f).coerceAtMost(28f)
             reflowText.setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
             prefs.edit().putFloat(SettingsActivity.REFLOW_TEXT_SP, reflowTextSp).apply()
         })
-        hdr.addView(smallTextBtn("🔊") { startReadAloud() })
+        hdr.addView(barIcon(R.drawable.ic_volume_up, R.string.read_aloud) { startReadAloud() })
         wrap.addView(hdr, LinearLayout.LayoutParams(-1, -2))
 
         reflowText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, reflowTextSp)
+            SahlUi.applyFont(this)
             setLineSpacing(dp(6).toFloat(), 1.15f)
             setTextIsSelectable(true)
             setPadding(dp(20), dp(18), dp(20), dp(24))
@@ -2852,12 +2799,12 @@ class ReaderActivity : Activity(), PdfView.Listener {
             setBackgroundColor(getColor(R.color.reader_bar))
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
-        foot.addView(smallTextBtn("‹") {
+        foot.addView(barIcon(R.drawable.ic_chevron_prev, R.string.prev_page) {
             val prev = (pdfView.page - 1).coerceAtLeast(0)
             pdfView.goTo(prev)
             loadReflowPage(prev)
         }, LinearLayout.LayoutParams(0, dp(40), 1f))
-        foot.addView(smallTextBtn("›") {
+        foot.addView(barIcon(R.drawable.ic_chevron_next, R.string.next_page) {
             val next = (pdfView.page + 1).coerceAtMost((pdfView.pageCount - 1).coerceAtLeast(0))
             pdfView.goTo(next)
             loadReflowPage(next)
@@ -2909,41 +2856,50 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     // ---- Offline Read-Aloud (TextToSpeech) ---------------------------------------------
 
+    private fun setTtsPlayIcon(playing: Boolean) {
+        ttsPlayBtn.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
+        ttsPlayBtn.contentDescription = getString(if (playing) R.string.tts_pause else R.string.tts_play)
+    }
+
     private fun buildTtsBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.rounded(Color.parseColor("#EB0B110F"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
+            background = Ui.rounded(Color.parseColor("#EB0F1715"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
             setPadding(dp(12), dp(6), dp(10), dp(6))
             visibility = View.GONE
         }
         ttsStatus = TextView(this).apply {
-            setTextColor(Color.parseColor("#F5C84C")); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2C25B"))
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(4), 0, dp(8), 0)
         }
         bar.addView(ttsStatus)
-        bar.addView(smallTextBtn("‹") {
+        bar.addView(barIcon(R.drawable.ic_chevron_prev, R.string.prev_page) {
             if (ttsPage > 0) speakPage(ttsPage - 1)
         })
-        ttsPlayBtn = smallTextBtn("⏸") {
+        ttsPlayBtn = barIcon(R.drawable.ic_pause, R.string.tts_pause) {
             if (ttsPlaying) {
                 ttsPlaying = false
                 tts?.stop()
-                ttsPlayBtn.text = "▶"
+                setTtsPlayIcon(false)
             } else {
                 ttsPlaying = true
-                ttsPlayBtn.text = "⏸"
+                setTtsPlayIcon(true)
                 speakNextChunk()
             }
         }
         bar.addView(ttsPlayBtn)
-        bar.addView(smallTextBtn("›") {
+        bar.addView(barIcon(R.drawable.ic_chevron_next, R.string.next_page) {
             val n = pdfView.pageCount
             if (ttsPage + 1 < n) speakPage(ttsPage + 1)
         })
         ttsSpeedBtn = TextView(this).apply {
             text = "1.0×"
-            setTextColor(Color.WHITE); textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             setOnClickListener {
                 val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -3014,7 +2970,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             if (txt.isEmpty()) {
                 Toast.makeText(this, R.string.tts_empty_page, Toast.LENGTH_SHORT).show()
                 ttsPlaying = false
-                ttsPlayBtn.text = "▶"
+                setTtsPlayIcon(false)
                 return@call
             }
             val hasArabic = txt.any { it in '\u0600'..'\u06FF' }
@@ -3023,7 +2979,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             if (ttsChunks.isEmpty()) ttsChunks = listOf(txt)
             ttsChunkIdx = 0
             ttsPlaying = true
-            ttsPlayBtn.text = "⏸"
+            setTtsPlayIcon(true)
             speakNextChunk()
         }
     }
@@ -3043,37 +2999,40 @@ class ReaderActivity : Activity(), PdfView.Listener {
     // ---- Password Protect & Unlock -----------------------------------------------------
 
     private fun startProtectPdf() {
-        val pal = Palette(this)
-        val p1 = EditText(this).apply {
-            hint = getString(R.string.new_password_hint)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setTextColor(pal.text); setHintTextColor(pal.sub)
-        }
-        val p2 = EditText(this).apply {
-            hint = getString(R.string.confirm_password_hint)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setTextColor(pal.text); setHintTextColor(pal.sub)
-        }
+        val p1 = SahlUi.styledInput(
+            this,
+            getString(R.string.new_password_hint),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        val p2 = SahlUi.styledInput(
+            this,
+            getString(R.string.confirm_password_hint),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(p1)
-            addView(p2)
+            addView(p1, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            addView(p2, LinearLayout.LayoutParams(-1, -2))
         }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.protect_pdf)
-            .setView(box)
-            .setPositiveButton(R.string.save_copy) { _, _ ->
+        var dlgRef: android.app.Dialog? = null
+        dlgRef = SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.protect_pdf),
+            content = box,
+            positiveText = getString(R.string.save_copy),
+            dismissOnPositive = false,
+            onPositive = {
                 val a = p1.text.toString()
                 val b = p2.text.toString()
                 if (a.isEmpty()) {
                     Toast.makeText(this, R.string.password_empty, Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@sahlDialog
                 }
                 if (a != b) {
                     Toast.makeText(this, R.string.passwords_mismatch, Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@sahlDialog
                 }
+                dlgRef?.dismiss()
                 pendingProtectPassword = a
                 val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
                 val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -3083,9 +3042,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 try { startActivityForResult(i, 47) } catch (_: Exception) {
                     Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun startUnlockPdf() {

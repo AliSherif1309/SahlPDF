@@ -1,15 +1,13 @@
 package com.sahl.pdf
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.util.LruCache
 import android.view.Gravity
 import android.view.View
@@ -54,9 +52,16 @@ class ScanActivity : Activity() {
 
     private fun dp(v: Number) = Ui.dp(this, v)
 
+    private fun gridColumnsFor(cfg: Configuration = resources.configuration): Int = when {
+        cfg.screenWidthDp >= 720 -> 4
+        cfg.screenWidthDp >= 520 -> 3
+        else -> 2
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlCore.enableEdgeToEdge(this)
         pal = Palette(this)
         buildUi()
         val scansDir = File(cacheDir, "scans")
@@ -70,6 +75,14 @@ class ScanActivity : Activity() {
                 }
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::grid.isInitialized) {
+            grid.numColumns = gridColumnsFor(newConfig)
+        }
+        SahlUi.reconfigureOpenDialogs()
     }
 
     override fun onDestroy() {
@@ -103,6 +116,7 @@ class ScanActivity : Activity() {
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_back)
             setColorFilter(pal.text)
+            contentDescription = getString(R.string.app_name)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             Ui.focusable(this, 0, dp(22).toFloat(), pal.gold)
             setOnClickListener { finish() }
@@ -111,27 +125,27 @@ class ScanActivity : Activity() {
         header.addView(TextView(this).apply {
             text = getString(R.string.scan_to_pdf)
             textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(pal.text)
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(4), 0, dp(8), 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
 
-        header.addView(pill(getString(R.string.save_pdf), pal.accent, Color.WHITE) { startSave() })
+        header.addView(pill(getString(R.string.save_pdf), pal.accent, pal.onAccent) { startSave() })
         root.addView(header)
 
         val addRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(12), 0, dp(12), dp(8))
         }
-        addRow.addView(pill(getString(R.string.take_photo), pal.card, pal.text) { takePhoto() },
+        addRow.addView(pill(getString(R.string.take_photo), pal.card, pal.text, pal.divider) { takePhoto() },
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        addRow.addView(pill(getString(R.string.from_gallery), pal.card, pal.text) { pickImages() },
+        addRow.addView(pill(getString(R.string.from_gallery), pal.card, pal.text, pal.divider) { pickImages() },
             LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(addRow)
 
         val body = FrameLayout(this)
         grid = GridView(this).apply {
-            numColumns = if (resources.configuration.screenWidthDp >= 600) 3 else 2
+            numColumns = gridColumnsFor()
             horizontalSpacing = dp(10)
             verticalSpacing = dp(10)
             setPadding(dp(12), dp(4), dp(12), dp(12))
@@ -148,6 +162,7 @@ class ScanActivity : Activity() {
             text = getString(R.string.scan_empty)
             textSize = 15f
             setTextColor(pal.sub)
+            SahlUi.applyFont(this)
             gravity = Gravity.CENTER
             setPadding(dp(32), dp(32), dp(32), dp(32))
         }
@@ -163,29 +178,54 @@ class ScanActivity : Activity() {
             setBackgroundColor(pal.card)
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
-        bar.addView(pill("◀", pal.bg, pal.text) { move(-1) },
-            LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(4) })
-        bar.addView(pill("▶", pal.bg, pal.text) { move(1) },
-            LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(4) })
-        bar.addView(pill("↻ 90°", pal.bg, pal.text) { rotate() },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) })
-        bar.addView(pill(getString(R.string.filter_btn), pal.bg, pal.text) { cycleFilter() },
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_left,
+                contentDesc = getString(R.string.move_left),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { move(-1) },
+            LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(4) },
+        )
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_right,
+                contentDesc = getString(R.string.move_right),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { move(1) },
+            LinearLayout.LayoutParams(0, -2, 0.8f).apply { marginEnd = dp(4) },
+        )
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_rotate_cw,
+                label = getString(R.string.rotate_90),
+                contentDesc = getString(R.string.rotate_90),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { rotate() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) },
+        )
+        bar.addView(pill(getString(R.string.filter_btn), pal.surfaceAlt, pal.text) { cycleFilter() },
             LinearLayout.LayoutParams(0, -2, 1.1f).apply { marginEnd = dp(4) })
-        bar.addView(pill(getString(R.string.delete), Color.parseColor("#B83B3B"), Color.WHITE) { delete() },
+        bar.addView(pill(getString(R.string.delete), pal.danger, pal.onAccent) { delete() },
             LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(bar)
 
         setContentView(root)
     }
 
-    private fun pill(label: String, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
+    private fun pill(label: String, bg: Int, fg: Int, strokeColor: Int = 0, click: () -> Unit) = TextView(this).apply {
         text = label
         setTextColor(fg)
         textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
+        SahlUi.applyFont(this, bold = true)
         gravity = Gravity.CENTER
         setPadding(dp(10), dp(9), dp(10), dp(9))
-        Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
+        Ui.focusable(this, bg, dp(14).toFloat(), pal.gold, if (strokeColor != 0) dp(1) else 0, strokeColor)
         setOnClickListener { click() }
     }
 
@@ -425,18 +465,20 @@ class ScanActivity : Activity() {
                         if (ok) {
                             exported = true
                             Library.keepAccess(this, outUri, grantFlags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-                            AlertDialog.Builder(this)
-                                .setMessage(R.string.saved_pdf)
-                                .setPositiveButton(R.string.open) { _, _ ->
+                            SahlUi.sahlDialog(
+                                activity = this,
+                                message = getString(R.string.saved_pdf),
+                                positiveText = getString(R.string.open),
+                                onPositive = {
                                     startActivity(
                                         Intent(this, ReaderActivity::class.java)
                                             .setData(outUri)
                                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     )
                                     finish()
-                                }
-                                .setNegativeButton(android.R.string.ok, null)
-                                .show()
+                                },
+                                negativeText = getString(android.R.string.ok),
+                            )
                         } else {
                             Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                         }
@@ -462,6 +504,7 @@ class ScanActivity : Activity() {
                 }, LinearLayout.LayoutParams(-1, dp(180)))
                 addView(TextView(context).apply {
                     textSize = 12f
+                    SahlUi.applyFont(this)
                     gravity = Gravity.CENTER
                     setPadding(0, dp(4), 0, 0)
                 })

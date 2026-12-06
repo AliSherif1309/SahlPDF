@@ -2,10 +2,10 @@ package com.sahl.pdf
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -76,6 +77,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlCore.enableEdgeToEdge(this)
         pal = Palette(this)
         deviceTab = savedInstanceState?.getBoolean("device") ?: false
         buildUi()
@@ -92,6 +94,11 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.reconfigureOpenDialogs()
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -130,20 +137,15 @@ class MainActivity : Activity() {
         header.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 26f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(pal.text)
+            SahlUi.applyFont(this, bold = true)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        updateChip = TextView(this).apply {
-            text = getString(R.string.update_chip)
-            setTextColor(Color.BLACK)
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            Ui.focusable(this, Color.parseColor("#F5C84C"), dp(16).toFloat(), pal.text)
+        updateChip = SahlUi.statusPill(this, getString(R.string.update_chip), pal.gold, Color.parseColor("#111C18")).apply {
+            Ui.focusable(this, pal.gold, dp(16).toFloat(), pal.text)
             visibility = View.GONE
             setOnClickListener { release?.let { showUpdate(it) } }
         }
-        header.addView(updateChip)
+        header.addView(updateChip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_sahl_settings)
             setColorFilter(pal.text)
@@ -161,11 +163,13 @@ class MainActivity : Activity() {
             Ui.focusable(this, pal.accent, dp(18).toFloat(), pal.gold)
             setOnClickListener { pickFile() }
         }
-        open.addView(ImageView(this).apply { setImageResource(R.drawable.ic_open); setColorFilter(Color.WHITE) },
+        open.addView(ImageView(this).apply { setImageResource(R.drawable.ic_open); setColorFilter(pal.onAccent) },
             LinearLayout.LayoutParams(dp(22), dp(22)))
         open.addView(TextView(this).apply {
             text = getString(R.string.open_pdf)
-            setTextColor(Color.WHITE); textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(pal.onAccent)
+            textSize = 16f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(10), 0, dp(10), 0)
         })
         root.addView(open, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) })
@@ -178,10 +182,10 @@ class MainActivity : Activity() {
             text = getString(labelRes)
             setTextColor(pal.text)
             textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
+            SahlUi.applyFont(this, bold = true)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(11), dp(12), dp(11))
-            Ui.focusable(this, pal.card, dp(16).toFloat(), pal.gold)
+            Ui.focusable(this, pal.card, dp(16).toFloat(), pal.gold, dp(1), pal.divider)
             setOnClickListener { click() }
         }
         if (!Ui.isTv(this)) {
@@ -205,7 +209,7 @@ class MainActivity : Activity() {
         tabs.addView(tabDevice, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         tabs.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
         val selectBtn = tab(R.string.select_mode) { toggleMultiSelect(!multiSelect) }.apply {
-            Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold)
+            Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold, dp(1), pal.divider)
             setTextColor(pal.text)
         }
         tabs.addView(selectBtn)
@@ -215,13 +219,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = Ui.rounded(pal.card, dp(16).toFloat(), dp(1), pal.divider)
-            setPadding(dp(14), dp(4), dp(8), dp(4))
+            setPadding(dp(14), dp(4), dp(6), dp(4))
         }
         searchBox = android.widget.EditText(this).apply {
             hint = getString(R.string.search_files_hint)
             setTextColor(pal.text)
             setHintTextColor(pal.sub)
             textSize = 14.5f
+            SahlUi.applyFont(this)
             isSingleLine = true
             background = null
             setPadding(0, dp(6), dp(6), dp(6))
@@ -235,17 +240,18 @@ class MainActivity : Activity() {
             })
         }
         searchWrap.addView(searchBox, LinearLayout.LayoutParams(0, -2, 1f))
-        searchWrap.addView(TextView(this).apply {
-            text = "✕"
-            textSize = 15f
-            setTextColor(pal.sub)
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener { searchBox.setText("") }
-        })
+        searchWrap.addView(SahlUi.iconButton(
+            this,
+            R.drawable.ic_close,
+            getString(R.string.clear_search),
+            pal.sub,
+            Color.TRANSPARENT,
+            sizeDp = 36,
+            iconPaddingDp = 8,
+        ) { searchBox.setText("") })
         root.addView(searchWrap, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
 
-        val body = android.widget.FrameLayout(this)
+        val body = FrameLayout(this)
         list = ListView(this).apply {
             divider = null
             selector = Ui.rounded(0, dp(16).toFloat(), dp(2), pal.gold)
@@ -263,7 +269,7 @@ class MainActivity : Activity() {
                 true
             }
         }
-        body.addView(list, android.widget.FrameLayout.LayoutParams(-1, -1))
+        body.addView(list, FrameLayout.LayoutParams(-1, -1))
 
         empty = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -273,19 +279,24 @@ class MainActivity : Activity() {
         empty.addView(ImageView(this).apply { setImageResource(R.drawable.ic_sahl_pdf); alpha = 0.7f },
             LinearLayout.LayoutParams(dp(56), dp(56)))
         emptyText = TextView(this).apply {
-            setTextColor(pal.sub); textSize = 15f; gravity = Gravity.CENTER
+            setTextColor(pal.sub)
+            textSize = 15f
+            SahlUi.applyFont(this)
+            gravity = Gravity.CENTER
             setPadding(0, dp(12), 0, dp(12))
         }
         empty.addView(emptyText)
         accessButton = TextView(this).apply {
             text = getString(R.string.allow_access)
-            setTextColor(Color.WHITE); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(pal.onAccent)
+            textSize = 15f
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(20), dp(10), dp(20), dp(10))
             Ui.focusable(this, pal.accent, dp(18).toFloat(), pal.gold)
             setOnClickListener { requestAccess() }
         }
         empty.addView(accessButton)
-        body.addView(empty, android.widget.FrameLayout.LayoutParams(-1, -1))
+        body.addView(empty, FrameLayout.LayoutParams(-1, -1))
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
 
         bulkBar = LinearLayout(this).apply {
@@ -296,7 +307,9 @@ class MainActivity : Activity() {
         }
         fun bulkBtn(labelRes: Int, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
             text = getString(labelRes)
-            setTextColor(fg); textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg)
+            textSize = 13.5f
+            SahlUi.applyFont(this, bold = true)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(8), dp(12), dp(8))
             Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
@@ -308,22 +321,24 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(8))
         }
         bulkCount = TextView(this).apply {
-            setTextColor(pal.text); textSize = 14.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(pal.text)
+            textSize = 14.5f
+            SahlUi.applyFont(this, bold = true)
             maxLines = 1
         }
-        bulkSelectAllBtn = bulkBtn(R.string.select_all, pal.bg, pal.text) { toggleSelectAllRows() }
+        bulkSelectAllBtn = bulkBtn(R.string.select_all, pal.surfaceAlt, pal.text) { toggleSelectAllRows() }
         bulkTop.addView(bulkCount, LinearLayout.LayoutParams(0, -2, 1f))
         bulkTop.addView(bulkSelectAllBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        bulkTop.addView(bulkBtn(R.string.done, pal.bg, pal.sub) { toggleMultiSelect(false) })
+        bulkTop.addView(bulkBtn(R.string.done, pal.surfaceAlt, pal.sub) { toggleMultiSelect(false) })
         bulkBar.addView(bulkTop)
 
         val bulkActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        bulkMergeBtn = bulkBtn(R.string.merge_short, pal.accent, Color.WHITE) { mergeSelected() }
-        bulkShareBtn = bulkBtn(R.string.share, pal.bg, pal.text) { shareSelected() }
-        bulkRemoveBtn = bulkBtn(R.string.remove_recent, Color.parseColor("#B83B3B"), Color.WHITE) { removeSelected() }
+        bulkMergeBtn = bulkBtn(R.string.merge_short, pal.accent, pal.onAccent) { mergeSelected() }
+        bulkShareBtn = bulkBtn(R.string.share, pal.surfaceAlt, pal.text) { shareSelected() }
+        bulkRemoveBtn = bulkBtn(R.string.remove_recent, pal.danger, pal.onAccent) { removeSelected() }
         bulkActions.addView(bulkMergeBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
         bulkActions.addView(bulkShareBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
         bulkActions.addView(bulkRemoveBtn, LinearLayout.LayoutParams(0, -2, 1.3f))
@@ -337,15 +352,23 @@ class MainActivity : Activity() {
     private fun tab(label: Int, click: () -> Unit) = TextView(this).apply {
         text = getString(label)
         textSize = 14f
+        SahlUi.applyFont(this)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { click() }
     }
 
     private fun styleTabs() {
         for ((t, on) in listOf(tabRecent to !deviceTab, tabDevice to deviceTab)) {
-            Ui.focusable(t, if (on) pal.accent else pal.card, dp(18).toFloat(), pal.gold)
-            t.setTextColor(if (on) Color.WHITE else pal.text)
-            t.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            Ui.focusable(
+                t,
+                if (on) pal.accent else pal.card,
+                dp(18).toFloat(),
+                pal.gold,
+                if (on) 0 else dp(1),
+                pal.divider,
+            )
+            t.setTextColor(if (on) pal.onAccent else pal.text)
+            SahlUi.applyFont(t, bold = on)
         }
     }
 
@@ -530,7 +553,12 @@ class MainActivity : Activity() {
         for (i in tries) {
             try { startActivity(i); return } catch (_: Exception) { }
         }
-        AlertDialog.Builder(this).setMessage(R.string.tv_access_hint).setPositiveButton(android.R.string.ok, null).show()
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.device_access_title),
+            message = getString(R.string.tv_access_hint),
+            positiveText = getString(android.R.string.ok),
+        )
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -567,15 +595,18 @@ class MainActivity : Activity() {
             startActivity(i)
         } catch (_: SecurityException) {
             if (book != null) {
-                AlertDialog.Builder(this)
-                    .setTitle(book.name.ifBlank { getString(R.string.app_name) })
-                    .setMessage(R.string.file_gone)
-                    .setPositiveButton(R.string.remove_recent) { _, _ ->
+                SahlUi.sahlDialog(
+                    activity = this,
+                    title = book.name.ifBlank { getString(R.string.app_name) },
+                    message = getString(R.string.file_gone),
+                    positiveText = getString(R.string.remove_recent),
+                    destructivePositive = true,
+                    onPositive = {
                         Library.remove(this, book.key)
                         refresh()
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                    },
+                    negativeText = getString(android.R.string.cancel),
+                )
             } else {
                 Toast.makeText(this, R.string.file_gone, Toast.LENGTH_LONG).show()
             }
@@ -589,12 +620,14 @@ class MainActivity : Activity() {
     }
 
     private fun showUpdate(r: Updater.Release) {
-        AlertDialog.Builder(this)
-            .setTitle(Updater.availableText(this, r))
-            .setMessage(r.notes.ifBlank { Updater.updateNowText(this) })
-            .setPositiveButton(Updater.updateNowText(this)) { _, _ -> Updater.download(this, r) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        SahlUi.sahlDialog(
+            activity = this,
+            title = Updater.availableText(this, r),
+            message = r.notes.ifBlank { Updater.updateNowText(this) },
+            positiveText = Updater.updateNowText(this),
+            onPositive = { Updater.download(this, r) },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun showWifiTransfer() {
@@ -616,11 +649,12 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(12), dp(24), dp(8))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         box.addView(TextView(this).apply {
             text = getString(R.string.send_from_phone_desc)
             textSize = 14f
+            SahlUi.applyFont(this)
             gravity = Gravity.CENTER
             setTextColor(pal.sub)
         })
@@ -638,8 +672,8 @@ class MainActivity : Activity() {
         }
         box.addView(TextView(this).apply {
             text = transfer.url
-            textSize = 17f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 16.5f
+            SahlUi.applyFont(this, bold = true)
             setTextColor(pal.accent)
             setTextIsSelectable(true)
             setPadding(0, dp(6), 0, dp(2))
@@ -651,19 +685,16 @@ class MainActivity : Activity() {
             setTextColor(pal.gold)
             setPadding(0, dp(2), 0, dp(6))
         })
-        statusView = TextView(this).apply {
-            text = getString(R.string.received_count, 0)
-            textSize = 14f
-            setTextColor(pal.text)
-        }
-        box.addView(statusView)
+        statusView = SahlUi.statusPill(this, getString(R.string.received_count, 0), pal.accentSoft, pal.accent)
+        box.addView(statusView, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
 
-        AlertDialog.Builder(this)
-            .setTitle(R.string.wifi_transfer)
-            .setView(box)
-            .setPositiveButton(android.R.string.ok, null)
-            .setOnDismissListener { transfer.stop() }
-            .show()
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.wifi_transfer),
+            content = box,
+            positiveText = getString(android.R.string.ok),
+            onDismiss = { transfer.stop() },
+        )
     }
 
     // ---- adapter -----------------------------------------------------------------------
@@ -678,7 +709,7 @@ class MainActivity : Activity() {
             val r = rows[position]
             val thumb = row.getChildAt(0) as ImageView
             val texts = row.getChildAt(1) as LinearLayout
-            val check = row.getChildAt(2) as TextView
+            val check = row.getChildAt(2) as FrameLayout
             (texts.getChildAt(0) as TextView).text = r.name.removeSuffix(".pdf").removeSuffix(".PDF")
             val subText = r.sub.ifEmpty {
                 if (r.size > 0L || r.dateMs > 0L) {
@@ -690,8 +721,7 @@ class MainActivity : Activity() {
             bindThumb(thumb, r.key?.takeIf { r.book != null })
             val isSel = multiSelect && selectedUris.contains(r.uri.toString())
             check.visibility = if (multiSelect) View.VISIBLE else View.GONE
-            check.text = if (isSel) "✓" else ""
-            check.background = Ui.rounded(if (isSel) pal.accent else pal.card, dp(12).toFloat(), dp(1), if (isSel) pal.accent else pal.divider)
+            SahlUi.updateCheckBadge(check, isSel)
             row.background = if (isSel) Ui.rounded(pal.card, dp(14).toFloat(), dp(1), pal.gold) else null
             return row
         }
@@ -702,21 +732,27 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             addView(ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                background = Ui.rounded(pal.card, dp(8).toFloat())
+                background = Ui.rounded(pal.card, dp(8).toFloat(), dp(1), pal.divider)
                 clipToOutline = true
             }, LinearLayout.LayoutParams(dp(46), dp(62)))
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), 0, dp(8), 0)
                 addView(TextView(context).apply {
-                    setTextColor(pal.text); textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextColor(pal.text)
+                    textSize = 15.5f
+                    SahlUi.applyFont(this, bold = true)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                 })
-                addView(TextView(context).apply { setTextColor(pal.sub); textSize = 13f; maxLines = 1 })
+                addView(TextView(context).apply {
+                    setTextColor(pal.sub)
+                    textSize = 13f
+                    SahlUi.applyFont(this)
+                    maxLines = 1
+                })
             }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(TextView(context).apply {
-                setTextColor(Color.WHITE); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
+            addView(SahlUi.checkBadge(context, false).apply {
                 visibility = View.GONE
             }, LinearLayout.LayoutParams(dp(24), dp(24)))
         }

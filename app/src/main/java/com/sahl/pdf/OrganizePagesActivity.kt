@@ -1,12 +1,11 @@
 package com.sahl.pdf
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -16,7 +15,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.ImageView
@@ -64,15 +62,30 @@ class OrganizePagesActivity : Activity() {
 
     private fun dp(v: Number) = Ui.dp(this, v)
 
+    private fun gridColumnsFor(cfg: Configuration = resources.configuration): Int = when {
+        cfg.screenWidthDp >= 720 -> 5
+        cfg.screenWidthDp >= 520 -> 4
+        else -> 3
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
+        SahlCore.enableEdgeToEdge(this)
         pal = Palette(this)
         uri = intent.data ?: run { finish(); return }
         docName = intent.getStringExtra(EXTRA_NAME) ?: "document"
         password = intent.getStringExtra(EXTRA_PASSWORD)
         buildUi()
         loadDoc()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::grid.isInitialized) {
+            grid.numColumns = gridColumnsFor(newConfig)
+        }
+        SahlUi.reconfigureOpenDialogs()
     }
 
     override fun onDestroy() {
@@ -105,6 +118,7 @@ class OrganizePagesActivity : Activity() {
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_back)
             setColorFilter(pal.text)
+            contentDescription = getString(R.string.app_name)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             Ui.focusable(this, 0, dp(22).toFloat(), pal.gold)
             setOnClickListener { finish() }
@@ -113,13 +127,13 @@ class OrganizePagesActivity : Activity() {
         titleView = TextView(this).apply {
             text = getString(R.string.organize_pages)
             textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(pal.text)
+            SahlUi.applyFont(this, bold = true)
             setPadding(dp(4), 0, dp(8), 0)
         }
         header.addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
 
-        header.addView(actionPill(getString(R.string.save_copy), pal.accent, Color.WHITE) {
+        header.addView(actionPill(getString(R.string.save_copy), pal.accent, pal.onAccent) {
             startSave(pages.toList(), "${baseName()}-organized.pdf")
         })
         root.addView(header)
@@ -129,16 +143,16 @@ class OrganizePagesActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), 0, dp(12), dp(8))
         }
-        selectAllBtn = actionPill(getString(R.string.select_all), pal.card, pal.text) { toggleSelectAll() }
+        selectAllBtn = actionPill(getString(R.string.select_all), pal.card, pal.text, pal.divider) { toggleSelectAll() }
         toolsStrip.addView(selectAllBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        toolsStrip.addView(actionPill(getString(R.string.split_extract), pal.card, pal.text) { showSplitDialog() },
+        toolsStrip.addView(actionPill(getString(R.string.split_extract), pal.card, pal.text, pal.divider) { showSplitDialog() },
             LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        toolsStrip.addView(actionPill(getString(R.string.more_tools), pal.card, pal.text) { showMoreTools() })
+        toolsStrip.addView(actionPill(getString(R.string.more_tools), pal.card, pal.text, pal.divider) { showMoreTools() })
         root.addView(toolsStrip)
 
         val body = FrameLayout(this)
         grid = GridView(this).apply {
-            numColumns = if (resources.configuration.screenWidthDp >= 600) 4 else 3
+            numColumns = gridColumnsFor()
             horizontalSpacing = dp(10)
             verticalSpacing = dp(10)
             setPadding(dp(12), dp(4), dp(12), dp(12))
@@ -161,13 +175,38 @@ class OrganizePagesActivity : Activity() {
             setBackgroundColor(pal.card)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        bar.addView(actionPill("◀", pal.bg, pal.text) { moveSelected(-1) },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        bar.addView(actionPill("▶", pal.bg, pal.text) { moveSelected(1) },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        bar.addView(actionPill("↻ 90°", pal.bg, pal.text) { rotateSelected() },
-            LinearLayout.LayoutParams(0, -2, 1.2f).apply { marginEnd = dp(6) })
-        bar.addView(actionPill(getString(R.string.delete), Color.parseColor("#B83B3B"), Color.WHITE) { deleteSelected() },
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_left,
+                contentDesc = getString(R.string.move_left),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { moveSelected(-1) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_arrow_right,
+                contentDesc = getString(R.string.move_right),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { moveSelected(1) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) },
+        )
+        bar.addView(
+            SahlUi.iconPillButton(
+                this,
+                R.drawable.ic_rotate_cw,
+                label = getString(R.string.rotate_90),
+                contentDesc = getString(R.string.rotate_90),
+                bgColor = pal.surfaceAlt,
+                fgColor = pal.text,
+            ) { rotateSelected() },
+            LinearLayout.LayoutParams(0, -2, 1.2f).apply { marginEnd = dp(6) },
+        )
+        bar.addView(actionPill(getString(R.string.delete), pal.danger, pal.onAccent) { deleteSelected() },
             LinearLayout.LayoutParams(0, -2, 1.2f))
         root.addView(bar)
 
@@ -176,14 +215,14 @@ class OrganizePagesActivity : Activity() {
 
     private fun baseName() = docName.removeSuffix(".pdf").removeSuffix(".PDF")
 
-    private fun actionPill(label: String, bg: Int, fg: Int, click: () -> Unit) = TextView(this).apply {
+    private fun actionPill(label: String, bg: Int, fg: Int, strokeColor: Int = 0, click: () -> Unit) = TextView(this).apply {
         text = label
         setTextColor(fg)
         textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
+        SahlUi.applyFont(this, bold = true)
         gravity = Gravity.CENTER
         setPadding(dp(11), dp(8), dp(11), dp(8))
-        Ui.focusable(this, bg, dp(14).toFloat(), pal.gold)
+        Ui.focusable(this, bg, dp(14).toFloat(), pal.gold, if (strokeColor != 0) dp(1) else 0, strokeColor)
         setOnClickListener { click() }
     }
 
@@ -279,133 +318,115 @@ class OrganizePagesActivity : Activity() {
     }
 
     private fun showSplitDialog() {
-        val opts = arrayOf(
-            getString(R.string.split_whole_pdf),
-            getString(R.string.split_every_n),
-            getString(R.string.extract_range),
-            getString(R.string.extract_selected),
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.split_extract),
+            items = listOf(
+                SahlUi.SheetItem(getString(R.string.split_whole_pdf)) {
+                    pendingTreeMode = TreeMode.SPLIT_WHOLE
+                    pendingSplitChunk = 1
+                    pickOutputFolder()
+                },
+                SahlUi.SheetItem(getString(R.string.split_every_n)) { askSplitChunkSize() },
+                SahlUi.SheetItem(getString(R.string.extract_range)) { askExtractRange() },
+                SahlUi.SheetItem(getString(R.string.extract_selected)) {
+                    val specs = selected.sorted().mapNotNull { pages.getOrNull(it) }
+                    if (specs.isEmpty()) Toast.makeText(this, R.string.select_pages_first, Toast.LENGTH_SHORT).show()
+                    else startSave(specs, "${baseName()}-extracted.pdf")
+                },
+            ),
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.split_extract)
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> {
-                        pendingTreeMode = TreeMode.SPLIT_WHOLE
-                        pendingSplitChunk = 1
-                        pickOutputFolder()
-                    }
-                    1 -> askSplitChunkSize()
-                    2 -> askExtractRange()
-                    3 -> {
-                        val specs = selected.sorted().mapNotNull { pages.getOrNull(it) }
-                        if (specs.isEmpty()) Toast.makeText(this, R.string.select_pages_first, Toast.LENGTH_SHORT).show()
-                        else startSave(specs, "${baseName()}-extracted.pdf")
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun askSplitChunkSize() {
-        val input = EditText(this).apply {
-            hint = getString(R.string.split_every_n_hint)
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("2")
-            setTextColor(pal.text)
-            setHintTextColor(pal.sub)
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.split_every_n)
-            .setView(box)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
+        val input = SahlUi.styledInput(
+            this,
+            getString(R.string.split_every_n_hint),
+            InputType.TYPE_CLASS_NUMBER,
+            initialText = "2",
+        )
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.split_every_n),
+            content = input,
+            positiveText = getString(android.R.string.ok),
+            onPositive = {
                 val n = (input.text.toString().toIntOrNull() ?: 1).coerceAtLeast(1)
                 pendingTreeMode = TreeMode.SPLIT_WHOLE
                 pendingSplitChunk = n
                 pickOutputFolder()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun askExtractRange() {
         val d = doc ?: return
-        val input = EditText(this).apply {
-            hint = getString(R.string.split_hint, d.pageCount)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setTextColor(pal.text)
-            setHintTextColor(pal.sub)
-        }
-        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.extract_range)
-            .setView(box)
-            .setPositiveButton(R.string.save_copy) { _, _ ->
+        val input = SahlUi.styledInput(
+            this,
+            getString(R.string.split_hint, d.pageCount),
+            InputType.TYPE_CLASS_TEXT,
+        )
+        SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.extract_range),
+            content = input,
+            positiveText = getString(R.string.save_copy),
+            onPositive = {
                 val indices = PdfTools.parsePageRanges(input.text.toString(), d.pageCount)
                 if (indices.isEmpty()) {
                     Toast.makeText(this, R.string.invalid_range, Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@sahlDialog
                 }
                 startSave(indices.map { PdfTools.PageSpec(it, 0) }, "${baseName()}-split.pdf")
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+            negativeText = getString(android.R.string.cancel),
+        )
     }
 
     private fun showMoreTools() {
-        val opts = arrayOf(
-            getString(R.string.compress_pdf),
-            getString(R.string.export_images),
-            getString(R.string.reverse_order),
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.more_tools),
+            items = listOf(
+                SahlUi.SheetItem(getString(R.string.compress_pdf)) { askCompressLevel() },
+                SahlUi.SheetItem(getString(R.string.export_images)) {
+                    pendingTreeMode = TreeMode.EXPORT_IMAGES
+                    pickOutputFolder()
+                },
+                SahlUi.SheetItem(getString(R.string.reverse_order)) {
+                    pages.reverse()
+                    selected.clear()
+                    updateHeader()
+                    (grid.adapter as BaseAdapter).notifyDataSetChanged()
+                },
+            ),
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.more_tools)
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> askCompressLevel()
-                    1 -> {
-                        pendingTreeMode = TreeMode.EXPORT_IMAGES
-                        pickOutputFolder()
-                    }
-                    2 -> {
-                        pages.reverse()
-                        selected.clear()
-                        updateHeader()
-                        (grid.adapter as BaseAdapter).notifyDataSetChanged()
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun askCompressLevel() {
-        val levels = arrayOf(
-            getString(R.string.compress_email),
-            getString(R.string.compress_balanced),
-            getString(R.string.compress_high_quality),
+        val levels = listOf(
+            getString(R.string.compress_email) to PdfTools.CompressPreset.EMAIL,
+            getString(R.string.compress_balanced) to PdfTools.CompressPreset.BALANCED,
+            getString(R.string.compress_high_quality) to PdfTools.CompressPreset.HIGH_QUALITY,
         )
-        val presets = arrayOf(
-            PdfTools.CompressPreset.EMAIL,
-            PdfTools.CompressPreset.BALANCED,
-            PdfTools.CompressPreset.HIGH_QUALITY,
-        )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.compress_pdf)
-            .setItems(levels) { _, which ->
-                pendingCompress = presets[which]
-                pendingExportPages = null
-                val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("application/pdf")
-                    .putExtra(Intent.EXTRA_TITLE, "${baseName()}-compressed.pdf")
-                try { startActivityForResult(i, REQ_SAVE) } catch (_: Exception) {
-                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.compress_pdf),
+            items = levels.map { (label, preset) ->
+                SahlUi.SheetItem(label) {
+                    pendingCompress = preset
+                    pendingExportPages = null
+                    val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/pdf")
+                        .putExtra(Intent.EXTRA_TITLE, "${baseName()}-compressed.pdf")
+                    try { startActivityForResult(i, REQ_SAVE) } catch (_: Exception) {
+                        Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            },
+        )
     }
 
     private fun pickOutputFolder() {
@@ -473,18 +494,20 @@ class OrganizePagesActivity : Activity() {
                         } else {
                             getString(R.string.saved_pdf)
                         }
-                        AlertDialog.Builder(this)
-                            .setMessage(msg)
-                            .setPositiveButton(R.string.open) { _, _ ->
+                        SahlUi.sahlDialog(
+                            activity = this,
+                            message = msg,
+                            positiveText = getString(R.string.open),
+                            onPositive = {
                                 startActivity(
                                     Intent(this, ReaderActivity::class.java)
                                         .setData(outUri)
                                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 )
                                 finish()
-                            }
-                            .setNegativeButton(android.R.string.ok, null)
-                            .show()
+                            },
+                            negativeText = getString(android.R.string.ok),
+                        )
                     } else {
                         Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                     }
@@ -546,12 +569,21 @@ class OrganizePagesActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(6), dp(6), dp(6), dp(6))
-                addView(ImageView(context).apply {
+                val thumbWrap = FrameLayout(context)
+                thumbWrap.addView(ImageView(context).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setBackgroundColor(Color.WHITE)
-                }, LinearLayout.LayoutParams(-1, dp(126)))
+                }, FrameLayout.LayoutParams(-1, -1))
+                thumbWrap.addView(SahlUi.checkBadge(context, true).apply {
+                    visibility = View.GONE
+                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(4)
+                    marginEnd = dp(4)
+                })
+                addView(thumbWrap, LinearLayout.LayoutParams(-1, dp(126)))
                 addView(TextView(context).apply {
                     textSize = 12f
+                    SahlUi.applyFont(this)
                     gravity = Gravity.CENTER
                     setPadding(0, dp(4), 0, 0)
                 })
@@ -559,11 +591,13 @@ class OrganizePagesActivity : Activity() {
             val spec = pages[position]
             val isSel = selected.contains(position)
             cell.background = Ui.rounded(pal.card, dp(12).toFloat(), if (isSel) dp(2) else dp(1), if (isSel) pal.gold else pal.divider)
-            val img = cell.getChildAt(0) as ImageView
+            val thumbWrap = cell.getChildAt(0) as FrameLayout
+            val img = thumbWrap.getChildAt(0) as ImageView
+            val badge = thumbWrap.getChildAt(1) as FrameLayout
             val lbl = cell.getChildAt(1) as TextView
+            badge.visibility = if (isSel) View.VISIBLE else View.GONE
             lbl.setTextColor(if (isSel) pal.gold else pal.text)
-            val prefix = if (isSel) "✓ " else ""
-            lbl.text = prefix + if (spec.rotationDeg == 0) "${spec.pageIndex + 1}" else "${spec.pageIndex + 1} · ${spec.rotationDeg}°"
+            lbl.text = if (spec.rotationDeg == 0) "${spec.pageIndex + 1}" else "${spec.pageIndex + 1} · ${spec.rotationDeg}°"
 
             val cacheKey = "${spec.pageIndex}:${spec.rotationDeg}"
             img.tag = cacheKey

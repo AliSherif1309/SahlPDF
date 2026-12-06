@@ -181,4 +181,26 @@
     <string name="confirm_password_hint">Confirm password</string>
     <string name="passwords_mismatch">Passwords do not match</string>
     <string name="password_empty">Enter a non-empty password</string>
+    <string name="crash_report_title">Sahl crash report</string>
+    <string name="crash_copy_report">Copy report</string>
+    <string name="crash_no_report">No report</string>
+    <string name="sahl_union">Sahl Union</string>
+    <string name="rotate_90">90°</string>
+    <string name="move_up">Move up</string>
+    <string name="move_down">Move down</string>
+    <string name="move_left">Move left</string>
+    <string name="move_right">Move right</string>
+    <string name="decrease_size">Decrease size</string>
+    <string name="increase_size">Increase size</string>
+    <string name="format_bold">Bold</string>
+    <string name="format_italic">Italic</string>
+    <string name="format_bullet">Bullet list</string>
+    <string name="format_checklist">Checklist</string>
+    <string name="tts_pause">Pause</string>
+    <string name="tts_play">Play</string>
+    <string name="search_results_list">All search results</string>
+    <string name="prev_match">Previous match</string>
+    <string name="next_match">Next match</string>
+    <string name="clear_search">Clear search</string>
+    <string name="install_app">Download app</string>
 </resources>
