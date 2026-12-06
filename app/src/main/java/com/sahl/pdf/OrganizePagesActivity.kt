@@ -41,10 +41,14 @@ class OrganizePagesActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var titleView: TextView
     private lateinit var selectAllBtn: TextView
-    private val io = Executors.newFixedThreadPool(2)
-    private val thumbs = LruCache<Int, Bitmap>(16 * 1024 * 1024)
+    private val io = Executors.newSingleThreadExecutor()
+    private val thumbs = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val pendingThumbFutures = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Future<*>>()
+    @Volatile private var destroyed = false
 
-    private var doc: PdfDoc? = null
+    @Volatile private var doc: PdfDoc? = null
     private lateinit var uri: Uri
     private var docName = "document"
     private var password: String? = null
@@ -73,8 +77,17 @@ class OrganizePagesActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        io.shutdownNow()
-        doc?.close()
+        destroyed = true
+        for (f in pendingThumbFutures.values) f.cancel(false)
+        pendingThumbFutures.clear()
+        runCatching {
+            io.execute {
+                val d = doc
+                doc = null
+                d?.close()
+            }
+        }
+        io.shutdown()
     }
 
     private fun buildUi() {
@@ -176,16 +189,21 @@ class OrganizePagesActivity : Activity() {
 
     private fun loadDoc() {
         io.execute {
+            if (destroyed) return@execute
             val opened = try { PdfDoc.open(this, uri, password) } catch (_: Throwable) { null }
+            if (destroyed) {
+                opened?.close()
+                return@execute
+            }
+            doc = opened
             runOnUiThread {
-                if (isFinishing) { opened?.close(); return@runOnUiThread }
+                if (isFinishing || destroyed) return@runOnUiThread
                 progress.visibility = View.GONE
                 if (opened == null) {
                     Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                     finish()
                     return@runOnUiThread
                 }
-                doc = opened
                 pages.clear()
                 for (i in 0 until opened.pageCount) pages += PdfTools.PageSpec(i, 0)
                 selected.clear()
@@ -418,6 +436,7 @@ class OrganizePagesActivity : Activity() {
 
         if (requestCode == REQ_SAVE) {
             val outUri = data.data ?: return
+            val grantFlags = data.flags
             val comp = pendingCompress
             val specs = pendingExportPages
             progress.visibility = View.VISIBLE
@@ -436,11 +455,15 @@ class OrganizePagesActivity : Activity() {
                         else if (specs != null) PdfTools.exportOrganized(this, uri, password, specs, os)
                     } ?: error("Cannot write")
                     true
-                } catch (_: Throwable) { false }
+                } catch (_: Throwable) {
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, outUri) }
+                    false
+                }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
                     if (ok) {
+                        Library.keepAccess(this, outUri, grantFlags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                         val msg = if (comp != null && beforeBytes > 0L && afterBytes > 0L) {
                             val beforeStr = android.text.format.Formatter.formatShortFileSize(this, beforeBytes)
                             val afterStr = android.text.format.Formatter.formatShortFileSize(this, afterBytes)
@@ -453,7 +476,11 @@ class OrganizePagesActivity : Activity() {
                         AlertDialog.Builder(this)
                             .setMessage(msg)
                             .setPositiveButton(R.string.open) { _, _ ->
-                                startActivity(Intent(this, ReaderActivity::class.java).setData(outUri))
+                                startActivity(
+                                    Intent(this, ReaderActivity::class.java)
+                                        .setData(outUri)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                )
                                 finish()
                             }
                             .setNegativeButton(android.R.string.ok, null)
@@ -538,27 +565,49 @@ class OrganizePagesActivity : Activity() {
             val prefix = if (isSel) "✓ " else ""
             lbl.text = prefix + if (spec.rotationDeg == 0) "${spec.pageIndex + 1}" else "${spec.pageIndex + 1} · ${spec.rotationDeg}°"
 
-            img.tag = position
-            val baseBmp = thumbs.get(spec.pageIndex)
-            if (baseBmp != null) {
-                if (spec.rotationDeg == 0) img.setImageBitmap(baseBmp)
-                else {
-                    val m = Matrix().apply { postRotate(spec.rotationDeg.toFloat()) }
-                    img.setImageBitmap(Bitmap.createBitmap(baseBmp, 0, 0, baseBmp.width, baseBmp.height, m, true))
-                }
+            val cacheKey = "${spec.pageIndex}:${spec.rotationDeg}"
+            img.tag = cacheKey
+            val cached = thumbs.get(cacheKey)
+            if (cached != null) {
+                img.setImageBitmap(cached)
             } else {
                 img.setImageBitmap(null)
                 val d = doc
-                if (d != null) {
-                    io.execute {
-                        val bmp = try { d.renderThumb(spec.pageIndex, dp(180)) } catch (_: Throwable) { null }
-                        if (bmp != null) {
-                            thumbs.put(spec.pageIndex, bmp)
-                            runOnUiThread {
-                                if (img.tag == position && !isFinishing) notifyDataSetChanged()
+                if (d != null && !destroyed && !pendingThumbFutures.containsKey(cacheKey)) {
+                    val widthPx = dp(180)
+                    val fut = runCatching {
+                        io.submit {
+                            try {
+                                if (destroyed) return@submit
+                                val raw = try { d.renderThumb(spec.pageIndex, widthPx) } catch (_: Throwable) { null } ?: return@submit
+                                val bmp = if (spec.rotationDeg == 0) {
+                                    raw
+                                } else {
+                                    try {
+                                        val m = Matrix().apply { postRotate(spec.rotationDeg.toFloat()) }
+                                        Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { raw.recycle() }
+                                    } catch (_: Throwable) {
+                                        raw.recycle()
+                                        null
+                                    }
+                                } ?: return@submit
+                                if (destroyed) {
+                                    bmp.recycle()
+                                    return@submit
+                                }
+                                thumbs.put(cacheKey, bmp)
+                                runOnUiThread {
+                                    if (!isFinishing && !destroyed) {
+                                        if (img.tag == cacheKey) img.setImageBitmap(bmp)
+                                        else notifyDataSetChanged()
+                                    }
+                                }
+                            } finally {
+                                pendingThumbFutures.remove(cacheKey)
                             }
                         }
-                    }
+                    }.getOrNull()
+                    if (fut != null) pendingThumbFutures[cacheKey] = fut
                 }
             }
             return cell

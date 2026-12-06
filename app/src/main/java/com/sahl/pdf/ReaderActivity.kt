@@ -35,7 +35,6 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
@@ -1024,6 +1023,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 val ok = try {
                     contentResolver.openOutputStream(outUri)?.use { os -> edit(os) } ?: false
                 } catch (_: Throwable) { false }
+                if (!ok) runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, outUri) }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
@@ -1051,6 +1051,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                         EmbeddedAnnotations.saveAnnotations(this, uri, docPassword, anns, inks, shapes, sigs, os)
                     } ?: false
                 } catch (_: Throwable) { false }
+                if (!ok) runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, outUri) }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
@@ -1075,6 +1076,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     } ?: error("Cannot write")
                     true
                 } catch (_: Throwable) { false }
+                if (!ok) runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, outUri) }
                 runOnUiThread {
                     if (isFinishing) return@runOnUiThread
                     progress.visibility = View.GONE
@@ -1092,9 +1094,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
         Toast.makeText(this, R.string.saving_pdf, Toast.LENGTH_SHORT).show()
         progress.visibility = View.VISIBLE
         renderer.call({
-            contentResolver.openOutputStream(outUri)?.use { os ->
-                PdfExporter.export(d, anns, inks, shapes, os, sigs)
-            } ?: error("Cannot write")
+            try {
+                contentResolver.openOutputStream(outUri)?.use { os ->
+                    PdfExporter.export(d, anns, inks, shapes, os, sigs)
+                } ?: error("Cannot write")
+            } catch (t: Throwable) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, outUri) }
+                throw t
+            }
         }) { r ->
             progress.visibility = View.GONE
             r.onSuccess { Toast.makeText(this, R.string.saved_pdf, Toast.LENGTH_SHORT).show() }
@@ -1479,28 +1486,136 @@ class ReaderActivity : Activity(), PdfView.Listener {
         dlg.show()
     }
 
+    private fun isReadablePdfFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || !file.canRead() || file.length() < 5L) return false
+        return try {
+            file.inputStream().use { ins ->
+                val hdr = ByteArray(5)
+                val n = ins.read(hdr)
+                n >= 5 &&
+                    hdr[0] == '%'.code.toByte() &&
+                    hdr[1] == 'P'.code.toByte() &&
+                    hdr[2] == 'D'.code.toByte() &&
+                    hdr[3] == 'F'.code.toByte() &&
+                    hdr[4] == '-'.code.toByte()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Safely overwrites [targetUri] from [tmp] by verifying [tmp] is a readable non-empty PDF,
+     * backing up the original [targetUri] first when readable, and attempting to restore from
+     * the backup if writing fails mid-stream.
+     */
+    private fun safeOverwriteUri(appCtx: android.content.Context, targetUri: Uri, tmp: File): Boolean {
+        if (!isReadablePdfFile(tmp)) return false
+        val expectedLen = tmp.length()
+        val backup = File(appCtx.cacheDir, "bak_${System.nanoTime()}.pdf")
+        val hasBackup = try {
+            appCtx.contentResolver.openInputStream(targetUri)?.use { ins ->
+                FileOutputStream(backup).use { bos -> ins.copyTo(bos) }
+            } != null && backup.exists() && backup.length() > 0L
+        } catch (_: Throwable) {
+            false
+        }
+        var openedOut = false
+        var wroteOk = false
+        var restoredOk = false
+        try {
+            val os = appCtx.contentResolver.openOutputStream(targetUri, "wt") ?: return false
+            openedOut = true
+            os.use { out ->
+                tmp.inputStream().use { ins ->
+                    val copied = ins.copyTo(out)
+                    out.flush()
+                    if (copied != expectedLen) error("Short write: $copied != $expectedLen")
+                }
+            }
+            wroteOk = true
+            return true
+        } catch (_: Throwable) {
+            if (openedOut && hasBackup) {
+                restoredOk = try {
+                    val bakLen = backup.length()
+                    appCtx.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                        backup.inputStream().use { ins ->
+                            val copied = ins.copyTo(out)
+                            out.flush()
+                            copied == bakLen
+                        }
+                    } == true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            return false
+        } finally {
+            if (wroteOk || !openedOut || restoredOk || !hasBackup) {
+                runCatching { backup.delete() }
+            }
+        }
+    }
+
     private fun applyEmbeddedEdit(edit: (java.io.OutputStream) -> Boolean) {
         progress.visibility = View.VISIBLE
-        val tmp = java.io.File(cacheDir, "edit_${System.currentTimeMillis()}.pdf")
+        val appCtx = applicationContext
+        val targetUri = uri
+        val pwd = docPassword
+        val tmp = File(appCtx.cacheDir, "edit_${System.nanoTime()}.pdf")
         Thread {
             val wroteTmp = try {
-                FileOutputStream(tmp).use { os -> edit(os) } && tmp.exists() && tmp.length() > 0L
+                FileOutputStream(tmp).use { os -> edit(os) } && isReadablePdfFile(tmp)
             } catch (_: Throwable) { false }
-            val wroteInPlace = if (wroteTmp) {
-                try {
-                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        tmp.inputStream().use { ins -> ins.copyTo(out) }
-                    } != null
-                } catch (_: Throwable) { false }
-            } else false
-            tmp.delete()
-            runOnUiThread {
-                if (isFinishing) return@runOnUiThread
+            if (!wroteTmp) {
+                tmp.delete()
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    progress.visibility = View.GONE
+                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
+                }
+                return@Thread
+            }
+            val posted = renderer.callOrDrop(
+                block = {
+                    renderer.clearWaiting()
+                    val old = bgDoc
+                    bgDoc = null
+                    old?.close()
+                    val wroteInPlace = safeOverwriteUri(appCtx, targetUri, tmp)
+                    tmp.delete()
+                    val reopened = if (renderer.quit) null else runCatching {
+                        PdfDoc.open(appCtx, targetUri, pwd).also { bgDoc = it }
+                    }.getOrNull()
+                    wroteInPlace to reopened
+                },
+                onDropped = {
+                    tmp.delete()
+                },
+            ) { r ->
+                if (isFinishing) return@callOrDrop
                 progress.visibility = View.GONE
+                val pair = r.getOrNull()
+                val wroteInPlace = pair?.first == true
+                val reopened = pair?.second
+                if (reopened != null) {
+                    doc = reopened
+                    val updatedSize = Library.describe(this, uri).second
+                    if (updatedSize > 0L) {
+                        size = updatedSize
+                        Library.updateBookMeta(this, key, newSize = updatedSize)
+                    }
+                    val p = pdfView.page.coerceIn(0, reopened.pageCount - 1)
+                    seek.max = reopened.pageCount - 1
+                    pdfView.setDocument(reopened, p)
+                    reloadEmbeddedAnnotations()
+                    updateLabel(p)
+                }
                 if (wroteInPlace) {
                     Toast.makeText(this, R.string.saved_pdf, Toast.LENGTH_SHORT).show()
-                    reopenAtCurrentPage()
-                } else if (wroteTmp) {
+                    if (reopened == null) reopenAtCurrentPage()
+                } else {
                     // Original URI is read-only; ask user where to save updated copy
                     pendingEmbeddedEdit = edit
                     val base = name.removeSuffix(".pdf").removeSuffix(".PDF")
@@ -1511,9 +1626,10 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     try { startActivityForResult(i, 45) } catch (_: Exception) {
                         Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                     }
-                } else {
-                    Toast.makeText(this, R.string.cannot_open, Toast.LENGTH_SHORT).show()
                 }
+            }
+            if (!posted) {
+                tmp.delete()
             }
         }.start()
     }
@@ -2363,7 +2479,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             val wroteTmp = try {
                 FileOutputStream(tmp).use { os ->
                     EmbeddedAnnotations.fillFormFields(appCtx, targetUri, pwd, batch.edits, os)
-                } && tmp.exists() && tmp.length() > 0L
+                } && isReadablePdfFile(tmp)
             } catch (_: Throwable) {
                 false
             }
@@ -2388,13 +2504,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
                     bgDoc = null
                     old?.close()
 
-                    val wroteInPlace = try {
-                        appCtx.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                            tmp.inputStream().use { ins -> ins.copyTo(out) }
-                        } != null
-                    } catch (_: Throwable) {
-                        false
-                    }
+                    val wroteInPlace = safeOverwriteUri(appCtx, targetUri, tmp)
 
                     if (wroteInPlace) {
                         val newSize = tmp.length()
@@ -2441,13 +2551,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             if (!posted) {
                 try {
                     docClosedLatch.await(3, TimeUnit.SECONDS)
-                    val wroteInPlace = try {
-                        appCtx.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                            tmp.inputStream().use { ins -> ins.copyTo(out) }
-                        } != null
-                    } catch (_: Throwable) {
-                        false
-                    }
+                    val wroteInPlace = safeOverwriteUri(appCtx, targetUri, tmp)
                     if (wroteInPlace) {
                         val newSize = tmp.length()
                         if (newSize > 0L) Library.updateBookMeta(appCtx, docKey, newSize = newSize)
@@ -2590,7 +2694,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         formSaveExecutor.execute {
             val canReuse = tmpFile != null && tmpBatch != null && tmpBatch.edits == batch.edits &&
-                tmpFile.exists() && tmpFile.length() > 0L
+                isReadablePdfFile(tmpFile)
             val wrote = if (canReuse) {
                 val ok = try {
                     appCtx.contentResolver.openOutputStream(outUri)?.use { out ->
@@ -2609,6 +2713,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             }
 
             if (!wrote) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(appCtx.contentResolver, outUri) }
                 formFlushHandler.post {
                     if (isDestroyed) return@post
                     formEditState.completeFlushFailure(batch)

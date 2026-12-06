@@ -29,7 +29,11 @@ object Updater {
             setRequestProperty("Accept", "application/vnd.github+json")
             instanceFollowRedirects = true
         }
-        return con.inputStream.bufferedReader().use { it.readText() }
+        return try {
+            con.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            con.disconnect()
+        }
     }
 
     /** Blocking; call off the main thread. */

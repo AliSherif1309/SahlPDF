@@ -8,7 +8,9 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -42,10 +44,13 @@ class ScanActivity : Activity() {
     private lateinit var progress: ProgressBar
     private val io = Executors.newFixedThreadPool(2)
     private val pages = ArrayList<PdfTools.ScanPage>()
-    private val previews = HashMap<String, Bitmap>()
+    private val previews = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private var selected = 0
     private var pendingPhotoFile: File? = null
     private var pendingMlKitPdfUri: Uri? = null
+    private var exported = false
 
     private fun dp(v: Number) = Ui.dp(this, v)
 
@@ -54,13 +59,33 @@ class ScanActivity : Activity() {
         SahlCore.catchCrashes(this)
         pal = Palette(this)
         buildUi()
+        val scansDir = File(cacheDir, "scans")
+        io.execute {
+            val cutoff = System.currentTimeMillis() - 24L * 3600_000L
+            runCatching {
+                scansDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".jpg", ignoreCase = true) && f.lastModified() < cutoff) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        io.shutdownNow()
-        previews.values.forEach { it.recycle() }
-        previews.clear()
+        previews.evictAll()
+        if (exported && isFinishing) {
+            val toDelete = pages.map { it.filePath }
+            runCatching {
+                io.execute {
+                    for (path in toDelete) runCatching { File(path).delete() }
+                }
+            }
+            io.shutdown()
+        } else {
+            io.shutdownNow()
+        }
     }
 
     private fun buildUi() {
@@ -179,9 +204,17 @@ class ScanActivity : Activity() {
         refresh()
     }
 
+    private fun evictPreviewsFor(filePath: String) {
+        val prefix = "$filePath:"
+        for (k in previews.snapshot().keys) {
+            if (k.startsWith(prefix)) previews.remove(k)
+        }
+    }
+
     private fun rotate() {
         if (selected !in pages.indices) return
         val cur = pages[selected]
+        evictPreviewsFor(cur.filePath)
         pages[selected] = cur.copy(rotationDeg = (cur.rotationDeg + 90) % 360)
         refresh()
     }
@@ -189,6 +222,7 @@ class ScanActivity : Activity() {
     private fun cycleFilter() {
         if (selected !in pages.indices) return
         val cur = pages[selected]
+        evictPreviewsFor(cur.filePath)
         val filters = PdfTools.ScanFilter.entries
         val next = filters[(cur.filter.ordinal + 1) % filters.size]
         pages[selected] = cur.copy(filter = next)
@@ -197,7 +231,11 @@ class ScanActivity : Activity() {
 
     private fun delete() {
         if (selected !in pages.indices) return
-        pages.removeAt(selected)
+        val removed = pages.removeAt(selected)
+        evictPreviewsFor(removed.filePath)
+        if (pages.none { it.filePath == removed.filePath }) {
+            io.execute { runCatching { File(removed.filePath).delete() } }
+        }
         if (selected >= pages.size) selected = pages.lastIndex
         refresh()
     }
@@ -359,6 +397,7 @@ class ScanActivity : Activity() {
             }
             REQ_SAVE -> {
                 val outUri = data?.data ?: return
+                val grantFlags = data.flags
                 val mlUri = pendingMlKitPdfUri
                 pendingMlKitPdfUri = null
                 val snapshot = pages.toList()
@@ -376,15 +415,24 @@ class ScanActivity : Activity() {
                             } ?: error("Cannot write")
                         }
                         true
-                    } catch (_: Throwable) { false }
+                    } catch (_: Throwable) {
+                        runCatching { DocumentsContract.deleteDocument(contentResolver, outUri) }
+                        false
+                    }
                     runOnUiThread {
                         if (isFinishing) return@runOnUiThread
                         progress.visibility = View.GONE
                         if (ok) {
+                            exported = true
+                            Library.keepAccess(this, outUri, grantFlags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                             AlertDialog.Builder(this)
                                 .setMessage(R.string.saved_pdf)
                                 .setPositiveButton(R.string.open) { _, _ ->
-                                    startActivity(Intent(this, ReaderActivity::class.java).setData(outUri))
+                                    startActivity(
+                                        Intent(this, ReaderActivity::class.java)
+                                            .setData(outUri)
+                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    )
                                     finish()
                                 }
                                 .setNegativeButton(android.R.string.ok, null)
@@ -433,7 +481,7 @@ class ScanActivity : Activity() {
 
             val cacheKey = "${sp.filePath}:${sp.rotationDeg}:${sp.filter}"
             img.tag = cacheKey
-            val cached = previews[cacheKey]
+            val cached = previews.get(cacheKey)
             if (cached != null) {
                 img.setImageBitmap(cached)
             } else {
@@ -446,7 +494,7 @@ class ScanActivity : Activity() {
                     if (bmp != null) {
                         runOnUiThread {
                             if (isFinishing) { bmp.recycle(); return@runOnUiThread }
-                            previews[cacheKey] = bmp
+                            previews.put(cacheKey, bmp)
                             if (img.tag == cacheKey) img.setImageBitmap(bmp)
                         }
                     }

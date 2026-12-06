@@ -24,12 +24,13 @@ import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FilterOutputStream
-import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * PDF tools powered by Apache PDFBox-Android (lossless vector organize/split/merge,
@@ -37,6 +38,9 @@ import kotlin.math.roundToInt
  * for photo-to-PDF scanning and JPEG page export.
  */
 object PdfTools {
+
+    const val MAX_BITMAP_DIM_PX = 4096
+    const val MAX_BITMAP_PIXELS = 12_000_000L
 
     private val inited = AtomicBoolean(false)
 
@@ -104,16 +108,58 @@ object PdfTools {
             } else {
                 val a = token.substring(0, dash).trim().toIntOrNull() ?: continue
                 val b = token.substring(dash + 1).trim().toIntOrNull() ?: continue
-                val step = if (a <= b) 1 else -1
-                var cur = a
-                while (true) {
-                    if (cur in 1..pageCount && seen.add(cur - 1)) out += cur - 1
-                    if (cur == b) break
-                    cur += step
+                if (a <= b) {
+                    if (b < 1 || a > pageCount) continue
+                    val start = maxOf(a, 1)
+                    val end = minOf(b, pageCount)
+                    for (cur in start..end) {
+                        if (seen.add(cur - 1)) out += cur - 1
+                    }
+                } else {
+                    if (a < 1 || b > pageCount) continue
+                    val start = minOf(a, pageCount)
+                    val end = maxOf(b, 1)
+                    for (cur in start downTo end) {
+                        if (seen.add(cur - 1)) out += cur - 1
+                    }
                 }
             }
         }
         return out
+    }
+
+    /**
+     * Computes a safe bitmap size for a page of size [pageW] x [pageH] points, respecting
+     * [targetMaxSide] and [minScale]..[maxScale] while capping dimensions to [maxDimPx]
+     * and total pixel count to [maxPixels] so giant CAD/poster pages never trigger OOM.
+     */
+    fun fitBitmapSize(
+        pageW: Float,
+        pageH: Float,
+        targetMaxSide: Float,
+        minScale: Float,
+        maxScale: Float,
+        maxDimPx: Int = MAX_BITMAP_DIM_PX,
+        maxPixels: Long = MAX_BITMAP_PIXELS,
+    ): Pair<Int, Int> {
+        val pw = max(1f, pageW)
+        val ph = max(1f, pageH)
+        val scale = (targetMaxSide / max(pw, ph)).coerceIn(minScale, maxScale)
+        var bw = (pw * scale).toDouble()
+        var bh = (ph * scale).toDouble()
+        val maxSide = max(bw, bh)
+        if (maxSide > maxDimPx) {
+            val f = maxDimPx.toDouble() / maxSide
+            bw *= f
+            bh *= f
+        }
+        val pixels = bw * bh
+        if (pixels > maxPixels) {
+            val f = sqrt(maxPixels.toDouble() / pixels)
+            bw *= f
+            bh *= f
+        }
+        return max(1, bw.roundToInt()) to max(1, bh.roundToInt())
     }
 
     /**
@@ -175,18 +221,22 @@ object PdfTools {
     /** Losslessly merges all pages of [uris] in order into a single PDF written to [out]. */
     fun merge(context: Context, uris: List<Uri>, out: OutputStream) {
         ensureInit(context)
-        val streams = ArrayList<InputStream>(uris.size)
+        val tempFiles = ArrayList<File>(uris.size)
         try {
             val merger = PDFMergerUtility()
             for (u in uris) {
+                val tmp = File.createTempFile("sahl_merge_", ".pdf", context.cacheDir)
+                tempFiles += tmp
                 val ins = context.contentResolver.openInputStream(u) ?: error("Cannot open $u")
-                streams += ins
-                merger.addSource(ins)
+                ins.use { src ->
+                    tmp.outputStream().use { dst -> src.copyTo(dst) }
+                }
+                merger.addSource(tmp)
             }
             merger.destinationStream = out
             merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
         } finally {
-            for (s in streams) runCatching { s.close() }
+            for (f in tempFiles) runCatching { f.delete() }
         }
     }
 
@@ -298,9 +348,13 @@ object PdfTools {
                 val sz = doc.sizes[i]
                 val pw = max(1f, sz.width)
                 val ph = max(1f, sz.height)
-                val scale = (preset.maxSidePx.toFloat() / max(pw, ph)).coerceIn(0.4f, 1.5f)
-                val bw = max(1, (pw * scale).roundToInt())
-                val bh = max(1, (ph * scale).roundToInt())
+                val (bw, bh) = fitBitmapSize(
+                    pageW = pw,
+                    pageH = ph,
+                    targetMaxSide = preset.maxSidePx.toFloat(),
+                    minScale = 0.05f,
+                    maxScale = 1.5f,
+                )
                 val raw = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
                 try {
                     doc.render(i, raw, 0, 0, bw, bh)
@@ -358,9 +412,13 @@ object PdfTools {
         val sz = doc.sizes[pageIndex]
         val baseW = max(1, sz.width.roundToInt())
         val baseH = max(1, sz.height.roundToInt())
-        val scale = (1800f / max(baseW, baseH)).coerceIn(1f, 3f)
-        val bw = max(1, (baseW * scale).roundToInt())
-        val bh = max(1, (baseH * scale).roundToInt())
+        val (bw, bh) = fitBitmapSize(
+            pageW = baseW.toFloat(),
+            pageH = baseH.toFloat(),
+            targetMaxSide = 1800f,
+            minScale = 1f,
+            maxScale = 3f,
+        )
         val raw = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val bmp = try {
             doc.render(pageIndex, raw, 0, 0, bw, bh)
