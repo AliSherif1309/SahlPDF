@@ -36,6 +36,7 @@ class SettingsActivity : Activity() {
 
     private val io = Executors.newSingleThreadExecutor()
     private var refreshReadingUi: (() -> Unit)? = null
+    private var unionRefresh: (() -> Unit)? = null
     private var healthRefresh: (() -> Unit)? = null
     private var requestedStorageOnce = false
     private var requestedCameraOnce = false
@@ -284,7 +285,10 @@ class SettingsActivity : Activity() {
             SahlUi.applyFont(this, bold = true)
             setPadding(0, dp(8), 0, dp(4))
         })
-        union.addView(SahlUnionApps.strip(this, pal.sub))
+        unionRefresh = {
+            if (union.childCount > 1) union.removeViewAt(1)
+            union.addView(SahlUnionApps.strip(this, pal.sub))
+        }
         content.addView(union)
 
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -294,10 +298,12 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         healthRefresh?.invoke()
+        unionRefresh?.invoke()
     }
 
     override fun onDestroy() {
         healthRefresh = null
+        unionRefresh = null
         io.shutdown()
         super.onDestroy()
     }
@@ -439,5 +445,6 @@ class SettingsActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         SahlUi.reconfigureOpenDialogs()
+        unionRefresh?.invoke()
     }
 }
