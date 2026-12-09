@@ -1,182 +1,150 @@
 package com.sahl.pdf
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
-import android.os.Handler
-import android.os.Looper
+import android.os.Build
 import android.view.Gravity
 import android.view.View
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.text.Collator
 
-/**
- * Shows all Sahl Union apps inside Settings:
- *  - Installed apps show their real icon and open on tap.
- *  - Uninstalled apps show a Sahl emerald & gold download badge and directly download the latest APK.
- */
 object SahlUnionApps {
-    private data class UnionApp(
-        val pkgs: List<String>,
-        val en: String,
-        val ar: String,
-        val repo: String
+    private const val ACTION = "com.sahl.action.UNION_APP"
+    private const val LABEL = "com.sahl.union.short_label"
+    private const val ORDER = "com.sahl.union.order"
+
+    internal data class Entry(val pkg: String, val label: String, val order: Int, val intent: Intent)
+    private data class Legacy(val pkg: String, val label: Int, val order: Int)
+
+    private val legacy = listOf(
+        Legacy("com.sahl.phone", R.string.union_phone, 10),
+        Legacy("com.sahl.contacts", R.string.union_contacts, 20),
+        Legacy("com.sahl.messages", R.string.union_messages, 30),
+        Legacy("com.sahl.camera", R.string.union_camera, 40),
+        Legacy("com.sahl.gallery", R.string.union_gallery, 50),
+        Legacy("com.sahl.adhan", R.string.union_adhan, 60),
+        Legacy("com.sahl.tasks", R.string.union_tasks, 70),
+        Legacy("com.sahl.voice", R.string.union_voice, 75),
+        Legacy("com.sahl.tools", R.string.union_tools, 80),
+        Legacy("com.sahl.pdf", R.string.union_short_label, 90),
+        Legacy("com.aly.sahlpdf", R.string.union_short_label, 90),
+        Legacy("com.sahl.files", R.string.union_files, 100),
+        Legacy("com.sahl.sync", R.string.union_sync, 110),
+        Legacy("com.aly.sahlsync", R.string.union_sync, 110),
+        Legacy("com.sahl.home", R.string.union_home, 120),
+        Legacy("com.sahl.qibla", R.string.union_qibla, 130),
+        Legacy("com.aly.trueqibla", R.string.union_qibla, 130)
     )
 
-    private val apps = listOf(
-        UnionApp(listOf("com.sahl.phone"), "Phone", "الهاتف", "SahlPhone"),
-        UnionApp(listOf("com.sahl.contacts"), "Contacts", "جهات الاتصال", "SahlContacts"),
-        UnionApp(listOf("com.sahl.messages"), "Messages", "الرسائل", "SahlMessages"),
-        UnionApp(listOf("com.sahl.camera"), "Camera", "الكاميرا", "SahlCamera"),
-        UnionApp(listOf("com.sahl.gallery"), "Gallery", "المعرض", "SahlGallery"),
-        UnionApp(listOf("com.sahl.files"), "Files", "الملفات", "SahlFiles"),
-        UnionApp(listOf("com.sahl.adhan"), "Adhan", "الأذان", "SahlAdhan"),
-        UnionApp(listOf("com.sahl.qibla", "com.aly.trueqibla"), "Qibla", "القبلة", "SahlQibla"),
-        UnionApp(listOf("com.sahl.tools"), "Tools", "الأدوات", "SahlTools"),
-        UnionApp(listOf("com.aly.sahlsync"), "Sync", "المزامنة", "SahlSync"),
-        UnionApp(listOf("com.aly.sahlpdf", "com.sahl.pdf"), "PDF", "PDF", "SahlPDF"),
-        UnionApp(listOf("com.sahl.home"), "Theme", "الثيم", "SahlHome")
-    )
+    @Suppress("DEPRECATION")
+    internal fun discover(c: Context): List<Entry> {
+        val pm = c.packageManager
+        val locale = c.resources.configuration.locales[0]
+        val query = Intent(ACTION).addCategory(Intent.CATEGORY_DEFAULT)
+        val flags = PackageManager.GET_META_DATA or PackageManager.MATCH_DEFAULT_ONLY
+        val found = if (Build.VERSION.SDK_INT >= 33) {
+            pm.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(flags.toLong()))
+        } else {
+            pm.queryIntentActivities(query, flags)
+        }
+        val entries = linkedMapOf<String, Entry>()
+        for (result in found.sortedWith(compareBy({ it.activityInfo.packageName }, { it.activityInfo.name }))) {
+            val info = result.activityInfo
+            val pkg = info.packageName
+            if (pkg == c.packageName || !info.exported || !info.enabled || pkg in entries) continue
+            val known = legacy.firstOrNull { it.pkg == pkg }
+            val metadata = info.metaData
+            val labelId = metadata?.getInt(LABEL, 0) ?: 0
+            val localized = if (labelId != 0) {
+                runCatching {
+                    val foreign = c.createPackageContext(pkg, 0)
+                    val config = android.content.res.Configuration(foreign.resources.configuration)
+                    config.setLocale(locale)
+                    foreign.createConfigurationContext(config).getString(labelId)
+                }.getOrNull()
+            } else null
+            val label = localized?.takeIf { it.isNotBlank() }
+                ?: metadata?.getString(LABEL)?.takeIf { it.isNotBlank() }
+                ?: known?.let { c.getString(it.label) }
+                ?: result.loadLabel(pm).toString().removePrefix("Sahl ").removePrefix("سهل ")
+            val order = metadata?.getInt(ORDER, known?.order ?: Int.MAX_VALUE)
+                ?: known?.order ?: Int.MAX_VALUE
+            entries[pkg] = Entry(pkg, label, order, Intent(query).setComponent(ComponentName(pkg, info.name)))
+        }
+        for (app in legacy) {
+            if (app.pkg == c.packageName || app.pkg in entries) continue
+            val launch = pm.getLaunchIntentForPackage(app.pkg) ?: pm.getLeanbackLaunchIntentForPackage(app.pkg) ?: continue
+            entries[app.pkg] = Entry(app.pkg, c.getString(app.label), app.order, launch)
+        }
+        val collator = Collator.getInstance(locale)
+        return entries.values.sortedWith(compareBy<Entry> { it.order }
+            .thenComparator { a, b -> collator.compare(a.label, b.label) }
+            .thenBy { it.pkg })
+    }
 
     fun strip(c: Context, textColor: Int): View {
         val pm = c.packageManager
-        val pal = Palette(c)
-        val d = c.resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
-        val ar = c.resources.configuration.locales[0].language == "ar"
-
+        val density = c.resources.displayMetrics.density
+        fun dp(v: Float) = (v * density + 0.5f).toInt()
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, px(10), 0, px(4))
+            setPadding(0, dp(10f), 0, dp(8f))
         }
-
-        for (app in apps) {
-            var installedPkg: String? = null
-            var info: android.content.pm.ApplicationInfo? = null
-            for (p in app.pkgs) {
-                val ai = try { pm.getApplicationInfo(p, 0) } catch (_: Exception) { null }
-                if (ai != null) {
-                    installedPkg = p
-                    info = ai
-                    break
-                }
-            }
-
+        val entries = discover(c)
+        if (entries.isEmpty()) {
+            row.addView(TextView(c).apply {
+                setText(R.string.union_empty)
+                setTextColor(textColor)
+                SahlUi.applyFont(this)
+            })
+        }
+        for (entry in entries) {
             val item = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(px(6), px(4), px(10), px(4))
-                alpha = if (info != null) 1f else 0.78f
-                Ui.focusable(this, Color.TRANSPARENT, px(12).toFloat(), pal.gold)
+                minimumWidth = dp(72f)
+                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+                Ui.focusable(this, Color.TRANSPARENT, dp(14f).toFloat(), 0xFFD4A359.toInt())
+                contentDescription = entry.label
                 setOnClickListener {
-                    if (installedPkg != null) {
-                        try { pm.getLaunchIntentForPackage(installedPkg)?.let { c.startActivity(it) } } catch (_: Exception) { }
-                    } else {
-                        openLatestApk(c, app, ar)
+                    try {
+                        c.startActivity(Intent(entry.intent))
+                    } catch (_: Exception) {
+                        Toast.makeText(c, R.string.union_open_failed, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
-
-            if (info != null) {
-                item.addView(ImageView(c).apply {
-                    setImageDrawable(pm.getApplicationIcon(info))
-                    layoutParams = LinearLayout.LayoutParams(px(44), px(44))
-                })
-            } else {
-                val badge = FrameLayout(c).apply {
-                    background = GradientDrawable().apply {
-                        setColor(0xFF0B3B30.toInt())
-                        cornerRadius = px(12).toFloat()
-                        setStroke(px(1), pal.gold)
-                    }
-                    addView(ImageView(c).apply {
-                        setImageResource(R.drawable.ic_download)
-                        setColorFilter(pal.gold)
-                        contentDescription = c.getString(R.string.install_app)
-                        setPadding(px(10), px(10), px(10), px(10))
-                    }, FrameLayout.LayoutParams(-1, -1))
+            item.addView(ImageView(c).apply {
+                background = GradientDrawable().apply {
+                    setColor(0xFF0E4D3B.toInt())
+                    cornerRadius = dp(14f).toFloat()
+                    setStroke(dp(1.5f).coerceAtLeast(1), 0xFFD4A359.toInt())
                 }
-                item.addView(badge, LinearLayout.LayoutParams(px(44), px(44)))
-            }
-
-            val label = if (info != null) {
-                pm.getApplicationLabel(info).toString().removePrefix("Sahl ").removePrefix("سهل ")
-            } else {
-                if (ar) app.ar else app.en
-            }
+                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                setImageDrawable(runCatching { pm.getApplicationIcon(entry.pkg) }.getOrElse { pm.defaultActivityIcon })
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(56f), dp(56f)))
             item.addView(TextView(c).apply {
-                text = label
-                textSize = 11f
-                setTextColor(if (info != null) textColor else Color.argb(190, Color.red(textColor), Color.green(textColor), Color.blue(textColor)))
-                SahlUi.applyFont(this)
-                maxLines = 1
+                text = entry.label
+                textSize = 12f
+                setTextColor(textColor)
                 gravity = Gravity.CENTER
-                setPadding(0, px(4), 0, 0)
-            })
-            row.addView(item)
+                SahlUi.applyFont(this)
+                setPadding(0, dp(4f), 0, 0)
+            }, LinearLayout.LayoutParams(-2, -2))
+            row.addView(item, LinearLayout.LayoutParams(-2, -2))
         }
-
         return HorizontalScrollView(c).apply {
             isHorizontalScrollBarEnabled = false
             addView(row)
         }
-    }
-
-    private fun openLatestApk(c: Context, app: UnionApp, ar: Boolean) {
-        val appCtx = c.applicationContext
-        Toast.makeText(
-            appCtx,
-            if (ar) "جاري تحميل ${app.ar}..." else "Downloading Sahl ${app.en}...",
-            Toast.LENGTH_SHORT
-        ).show()
-
-        Thread {
-            val fallback = "https://github.com/AliSherif1309/${app.repo}/releases/latest"
-            val target = try {
-                val con = (URL("https://api.github.com/repos/AliSherif1309/${app.repo}/releases/latest").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    setRequestProperty("User-Agent", "SahlUnion")
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                }
-                try {
-                    if (con.responseCode in 200..299) {
-                        val body = con.inputStream.bufferedReader().use { it.readText() }
-                        val assets = JSONObject(body).optJSONArray("assets")
-                        var apkUrl: String? = null
-                        if (assets != null) {
-                            for (i in 0 until assets.length()) {
-                                val a = assets.getJSONObject(i)
-                                val name = a.optString("name", "")
-                                if (name.endsWith(".apk", ignoreCase = true)) {
-                                    apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotEmpty() }
-                                    break
-                                }
-                            }
-                        }
-                        apkUrl ?: fallback
-                    } else fallback
-                } finally {
-                    con.disconnect()
-                }
-            } catch (_: Exception) {
-                fallback
-            }
-
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    appCtx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (_: Exception) { }
-            }
-        }.start()
     }
 }
