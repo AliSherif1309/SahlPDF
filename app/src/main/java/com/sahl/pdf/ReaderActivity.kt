@@ -107,7 +107,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private val backStack = ArrayDeque<Int>()
     private val forwardStack = ArrayDeque<Int>()
     private var seekStartPage = -1
-    private var barsShown = true
+    private val chromeState = ReaderChromeState()
+    private val barsShown: Boolean get() = chromeState.visible
     private var searchOpen = false
     private var searchGen = 0
     private var searchHits: List<SearchHit> = emptyList()
@@ -261,6 +262,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val topContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(barColor)
+            isClickable = true
         }
 
         topBar = LinearLayout(this).apply {
@@ -333,6 +335,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(barColor)
             setPadding(dp(12), dp(4), dp(12), dp(6))
+            isClickable = true
         }
         val seekRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -512,24 +515,32 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private fun syncChromeInsets() {
         val topParent = topBar.parent as? View ?: return
-        val top = if (barsShown) topParent.height.toFloat() else 0f
-        val bottom = if (barsShown) bottomBar.height.toFloat() else 0f
+        val (top, bottom) = chromeState.chromeInsets(topParent.height.toFloat(), bottomBar.height.toFloat())
         pdfView.setChromeInsets(top, bottom)
     }
 
-    @Suppress("DEPRECATION")
     private fun setBars(show: Boolean) {
-        if (show == barsShown) return
-        barsShown = show
+        if (!chromeState.setVisible(show)) return
+        applyBarsVisibility(show)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyBarsVisibility(show: Boolean) {
         syncChromeInsets()
         val topParent = topBar.parent as View
         for (bar in listOf(topParent, bottomBar)) {
+            bar.animate().cancel()
             if (show) {
                 bar.visibility = View.VISIBLE
-                bar.animate().alpha(1f).setDuration(150).start()
+                bar.animate().alpha(1f).setDuration(150).withEndAction(null).start()
             } else {
                 bar.animate().alpha(0f).setDuration(150).withEndAction { bar.visibility = View.GONE }.start()
             }
+        }
+        if (show && ::pagePill.isInitialized) {
+            pagePill.removeCallbacks(hidePill)
+            pagePill.animate().cancel()
+            pagePill.alpha = 0f
         }
         if (Build.VERSION.SDK_INT >= 30) {
             window.insetsController?.let { c ->
@@ -675,7 +686,6 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 FileOutputStream(thumb).use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
             }) { }
         }
-        pdfView.postDelayed({ if (!isFinishing && !searchOpen && pdfView.zoom == 1f) setBars(false) }, 1800)
     }
 
     private fun reloadEmbeddedAnnotations() {
@@ -1653,8 +1663,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun seekTracking() = seek.isTracking
 
     override fun onTap() {
-        if (searchOpen) return
-        setBars(!barsShown)
+        if (chromeState.onDocumentTap(searchOpen)) {
+            applyBarsVisibility(chromeState.visible)
+        }
     }
 
     override fun onLinkTap(link: PageLink) {
@@ -3113,6 +3124,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::pagePill.isInitialized) pagePill.removeCallbacks(hidePill)
         formFlushHandler.removeCallbacks(formFlushRunnable)
         pendingFormTmpFile?.delete()
         pendingFormTmpFile = null
