@@ -42,6 +42,8 @@ class MainActivity : Activity() {
         val book: Book?,
         val size: Long = 0L,
         val dateMs: Long = 0L,
+        val pinned: Boolean = false,
+        val progress: Float = 0f,
     )
 
     private lateinit var pal: Palette
@@ -51,6 +53,13 @@ class MainActivity : Activity() {
     private lateinit var accessButton: TextView
     private lateinit var tabRecent: TextView
     private lateinit var tabDevice: TextView
+    private lateinit var sortBtn: TextView
+    private lateinit var continueCard: LinearLayout
+    private lateinit var continueThumb: ImageView
+    private lateinit var continueTitle: TextView
+    private lateinit var continueSub: TextView
+    private lateinit var continueBarFill: View
+    private var continueBook: Book? = null
     private lateinit var updateChip: TextView
     private lateinit var searchBox: android.widget.EditText
     private lateinit var bulkBar: LinearLayout
@@ -60,6 +69,7 @@ class MainActivity : Activity() {
     private lateinit var bulkRemoveBtn: TextView
     private lateinit var bulkSelectAllBtn: TextView
     private var deviceTab = false
+    private var sortOrder = Library.SortOrder.RECENT
     private var allRows: List<Row> = emptyList()
     private var rows: List<Row> = emptyList()
     private var filterQuery = ""
@@ -208,12 +218,71 @@ class MainActivity : Activity() {
         tabs.addView(tabRecent)
         tabs.addView(tabDevice, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         tabs.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+        sortBtn = tab(R.string.sort_by) { showSortSheet() }.apply {
+            Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold, dp(1), pal.divider)
+            setTextColor(pal.text)
+        }
+        tabs.addView(sortBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         val selectBtn = tab(R.string.select_mode) { toggleMultiSelect(!multiSelect) }.apply {
             Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold, dp(1), pal.divider)
             setTextColor(pal.text)
         }
         tabs.addView(selectBtn)
         root.addView(tabs)
+
+        // Continue Reading Hero Card
+        continueCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            Ui.focusable(this, pal.card, dp(18).toFloat(), pal.gold, dp(1), pal.accent)
+            visibility = View.GONE
+            setOnClickListener {
+                continueBook?.let { b -> openUri(Uri.parse(b.uri), b) }
+            }
+        }
+        continueThumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ui.rounded(pal.surfaceAlt, dp(8).toFloat(), dp(1), pal.divider)
+            clipToOutline = true
+        }
+        continueCard.addView(continueThumb, LinearLayout.LayoutParams(dp(44), dp(58)))
+        val continueMeta = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(10), 0)
+        }
+        continueMeta.addView(TextView(this).apply {
+            text = getString(R.string.continue_reading)
+            textSize = 11.5f
+            setTextColor(pal.accent)
+            SahlUi.applyFont(this, bold = true)
+        })
+        continueTitle = TextView(this).apply {
+            textSize = 15f
+            setTextColor(pal.text)
+            SahlUi.applyFont(this, bold = true)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        continueMeta.addView(continueTitle)
+        continueSub = TextView(this).apply {
+            textSize = 12f
+            setTextColor(pal.sub)
+            SahlUi.applyFont(this)
+            maxLines = 1
+        }
+        continueMeta.addView(continueSub)
+        val continueTrack = FrameLayout(this).apply {
+            background = Ui.rounded(pal.surfaceAlt, dp(3).toFloat())
+        }
+        continueBarFill = View(this).apply {
+            background = Ui.rounded(pal.accent, dp(3).toFloat())
+        }
+        continueTrack.addView(continueBarFill, FrameLayout.LayoutParams(0, -1))
+        continueMeta.addView(continueTrack, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(5) })
+        continueCard.addView(continueMeta, LinearLayout.LayoutParams(0, -2, 1f))
+        continueCard.addView(SahlUi.statusPill(this, getString(R.string.resume), pal.accentSoft, pal.accent))
+        root.addView(continueCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
 
         val searchWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -382,12 +451,31 @@ class MainActivity : Activity() {
     // ---- data --------------------------------------------------------------------------
 
     private fun refresh() {
+        val pinned = Library.pinnedKeys(this)
         if (!deviceTab) {
-            allRows = Library.all(this).map { b ->
+            val books = Library.all(this)
+            val latest = books.firstOrNull()
+            updateContinueCard(latest)
+            allRows = books.map { b ->
                 val parts = ArrayList<String>()
-                if (b.pages > 0) parts += getString(R.string.page_of, b.page + 1, b.pages)
+                val frac = if (b.pages > 0) ((b.page + 1).toFloat() / b.pages.toFloat()).coerceIn(0f, 1f) else 0f
+                if (b.pages > 0) {
+                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                    parts += "${getString(R.string.page_of, b.page + 1, b.pages)} ($pct%)"
+                }
+                if (b.size > 0L) parts += Formatter.formatShortFileSize(this, b.size)
                 parts += DateUtils.getRelativeTimeSpanString(b.opened, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
-                Row(Uri.parse(b.uri), b.name, parts.joinToString(" · "), b.key, b)
+                Row(
+                    uri = Uri.parse(b.uri),
+                    name = b.name,
+                    sub = parts.joinToString(" · "),
+                    key = b.key,
+                    book = b,
+                    size = b.size,
+                    dateMs = b.opened,
+                    pinned = b.key in pinned,
+                    progress = frac,
+                )
             }
             applyFilter()
             if (cachedDeviceRows == null && hasAccess()) {
@@ -398,6 +486,7 @@ class MainActivity : Activity() {
             }
             return
         }
+        updateContinueCard(null)
         if (!hasAccess()) {
             allRows = emptyList()
             rows = emptyList()
@@ -405,7 +494,7 @@ class MainActivity : Activity() {
             return
         }
         cachedDeviceRows?.let { cached ->
-            allRows = cached
+            allRows = cached.map { it.copy(pinned = it.key != null && it.key in pinned) }
             applyFilter()
         }
         io.execute {
@@ -414,15 +503,113 @@ class MainActivity : Activity() {
                 if (isFinishing) return@runOnUiThread
                 cachedDeviceRows = found
                 if (!deviceTab) return@runOnUiThread
-                allRows = found
+                val curPinned = Library.pinnedKeys(this)
+                allRows = found.map { it.copy(pinned = it.key != null && it.key in curPinned) }
                 applyFilter()
             }
         }
     }
 
+    private fun updateContinueCard(book: Book?) {
+        continueBook = book
+        val showHero = book != null && !deviceTab && filterQuery.isEmpty() && !multiSelect
+        continueCard.visibility = if (showHero) View.VISIBLE else View.GONE
+        if (!showHero || book == null) return
+        continueTitle.text = book.name.removeSuffix(".pdf").removeSuffix(".PDF")
+        val frac = if (book.pages > 0) ((book.page + 1).toFloat() / book.pages.toFloat()).coerceIn(0f, 1f) else 0f
+        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+        continueSub.text = if (book.pages > 0) "${getString(R.string.page_of, book.page + 1, book.pages)} · $pct%"
+        else DateUtils.getRelativeTimeSpanString(book.opened, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+        bindThumb(continueThumb, book.key)
+        continueCard.post {
+            val parentW = (continueBarFill.parent as? View)?.width ?: 0
+            if (parentW > 0) {
+                val lp = continueBarFill.layoutParams
+                lp.width = (parentW * frac).toInt().coerceAtLeast(if (frac > 0f) dp(6) else 0)
+                continueBarFill.layoutParams = lp
+            }
+        }
+    }
+
+    private fun showSortSheet() {
+        val orders = listOf(
+            Library.SortOrder.RECENT to R.string.sort_recent,
+            Library.SortOrder.NAME_ASC to R.string.sort_name,
+            Library.SortOrder.SIZE_DESC to R.string.sort_size,
+            Library.SortOrder.PROGRESS_DESC to R.string.sort_progress,
+        )
+        val cur = orders.indexOfFirst { it.first == sortOrder }.coerceAtLeast(0)
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = getString(R.string.sort_by),
+            selectedIndex = cur,
+            items = orders.map { (ord, res) ->
+                SahlUi.SheetItem(getString(res)) {
+                    sortOrder = ord
+                    applyFilter()
+                }
+            },
+        )
+    }
+
+    private fun showRowMenu(r: Row) {
+        val items = ArrayList<SahlUi.SheetItem>()
+        val docKey = r.key
+        if (docKey != null) {
+            val isPinned = Library.isPinned(this, docKey)
+            items += SahlUi.SheetItem(getString(if (isPinned) R.string.unpin_document else R.string.pin_document)) {
+                Library.togglePin(this, docKey)
+                refresh()
+            }
+        }
+        items += SahlUi.SheetItem(getString(R.string.organize_pages)) {
+            start(
+                Intent(this, OrganizePagesActivity::class.java)
+                    .setData(r.uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .putExtra(OrganizePagesActivity.EXTRA_NAME, r.name),
+            )
+        }
+        if (r.uri.scheme == "content") {
+            items += SahlUi.SheetItem(getString(R.string.share)) {
+                start(
+                    Intent.createChooser(
+                        Intent(Intent.ACTION_SEND)
+                            .setType("application/pdf")
+                            .putExtra(Intent.EXTRA_STREAM, r.uri)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                        getString(R.string.share),
+                    ),
+                )
+            }
+        }
+        if (r.book != null) {
+            items += SahlUi.SheetItem(getString(R.string.remove_recent)) {
+                Library.remove(this, r.book.key)
+                refresh()
+            }
+        }
+        SahlUi.sahlChoiceSheet(
+            activity = this,
+            title = r.name.removeSuffix(".pdf").removeSuffix(".PDF"),
+            items = items,
+        )
+    }
+
     private fun applyFilter() {
-        rows = if (filterQuery.isEmpty()) allRows
-        else allRows.filter { it.name.contains(filterQuery, ignoreCase = true) }
+        val normQ = ArabicSearch.normalize(filterQuery)
+        val filtered = if (normQ.isEmpty()) allRows
+        else allRows.filter { ArabicSearch.normalize(it.name).contains(normQ) }
+        rows = Library.sortItems(
+            items = filtered,
+            order = sortOrder,
+            isPinned = { it.pinned },
+            nameOf = { it.name },
+            sizeOf = { it.size },
+            dateOf = { it.dateMs },
+            progressOf = { it.progress },
+        )
+        updateContinueCard(continueBook)
         val emptyRes = if (filterQuery.isNotEmpty()) R.string.search_files_empty
         else if (deviceTab) R.string.empty_device else R.string.empty_recent
         show(emptyRes, needAccess = deviceTab && !hasAccess())
@@ -431,6 +618,7 @@ class MainActivity : Activity() {
     private fun toggleMultiSelect(on: Boolean) {
         multiSelect = on
         if (!on) selectedUris.clear()
+        updateContinueCard(continueBook)
         updateBulkBar()
         (list.adapter as BaseAdapter).notifyDataSetChanged()
     }
@@ -709,17 +897,41 @@ class MainActivity : Activity() {
             val r = rows[position]
             val thumb = row.getChildAt(0) as ImageView
             val texts = row.getChildAt(1) as LinearLayout
-            val check = row.getChildAt(2) as FrameLayout
-            (texts.getChildAt(0) as TextView).text = r.name.removeSuffix(".pdf").removeSuffix(".PDF")
+            val titleRow = texts.getChildAt(0) as LinearLayout
+            val titleView = titleRow.getChildAt(0) as TextView
+            val pinBadge = titleRow.getChildAt(1) as TextView
+            val subView = texts.getChildAt(1) as TextView
+            val progTrack = texts.getChildAt(2) as FrameLayout
+            val progFill = progTrack.getChildAt(0)
+            val moreBtn = row.getChildAt(2) as ImageView
+            val check = row.getChildAt(3) as FrameLayout
+
+            titleView.text = r.name.removeSuffix(".pdf").removeSuffix(".PDF")
+            pinBadge.visibility = if (r.pinned) View.VISIBLE else View.GONE
             val subText = r.sub.ifEmpty {
                 if (r.size > 0L || r.dateMs > 0L) {
                     (Formatter.formatShortFileSize(this@MainActivity, r.size) + " · " +
                         DateUtils.formatDateTime(this@MainActivity, r.dateMs, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH)).also { r.sub = it }
                 } else ""
             }
-            (texts.getChildAt(1) as TextView).text = subText
-            bindThumb(thumb, r.key?.takeIf { r.book != null })
+            subView.text = subText
+            if (r.progress > 0f) {
+                progTrack.visibility = View.VISIBLE
+                progTrack.post {
+                    val w = progTrack.width
+                    if (w > 0) {
+                        val lp = progFill.layoutParams
+                        lp.width = (w * r.progress).toInt().coerceAtLeast(dp(4))
+                        progFill.layoutParams = lp
+                    }
+                }
+            } else {
+                progTrack.visibility = View.GONE
+            }
+            bindThumb(thumb, r.key)
             val isSel = multiSelect && selectedUris.contains(r.uri.toString())
+            moreBtn.visibility = if (multiSelect) View.GONE else View.VISIBLE
+            moreBtn.setOnClickListener { showRowMenu(r) }
             check.visibility = if (multiSelect) View.VISIBLE else View.GONE
             SahlUi.updateCheckBadge(check, isSel)
             row.background = if (isSel) Ui.rounded(pal.card, dp(14).toFloat(), dp(1), pal.gold) else null
@@ -729,29 +941,62 @@ class MainActivity : Activity() {
         private fun makeRow() = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(10), dp(8), dp(10))
             addView(ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 background = Ui.rounded(pal.card, dp(8).toFloat(), dp(1), pal.divider)
                 clipToOutline = true
             }, LinearLayout.LayoutParams(dp(46), dp(62)))
-            addView(LinearLayout(context).apply {
+            val texts = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), 0, dp(8), 0)
-                addView(TextView(context).apply {
-                    setTextColor(pal.text)
-                    textSize = 15.5f
-                    SahlUi.applyFont(this, bold = true)
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                })
-                addView(TextView(context).apply {
-                    setTextColor(pal.sub)
-                    textSize = 13f
-                    SahlUi.applyFont(this)
-                    maxLines = 1
-                })
+                setPadding(dp(14), 0, dp(6), 0)
+            }
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(context).apply {
+                setTextColor(pal.text)
+                textSize = 15.5f
+                SahlUi.applyFont(this, bold = true)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, -2, 1f))
+            titleRow.addView(TextView(context).apply {
+                text = getString(R.string.pinned_badge)
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#111C18"))
+                SahlUi.applyFont(this, bold = true)
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                background = Ui.rounded(pal.gold, dp(10).toFloat())
+                visibility = View.GONE
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+            texts.addView(titleRow, LinearLayout.LayoutParams(-1, -2))
+            texts.addView(TextView(context).apply {
+                setTextColor(pal.sub)
+                textSize = 12.5f
+                SahlUi.applyFont(this)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            })
+            val progTrack = FrameLayout(context).apply {
+                background = Ui.rounded(pal.surfaceAlt, dp(2).toFloat())
+                visibility = View.GONE
+                addView(View(context).apply {
+                    background = Ui.rounded(pal.accent, dp(2).toFloat())
+                }, FrameLayout.LayoutParams(0, -1))
+            }
+            texts.addView(progTrack, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(5) })
+            addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_sahl_more)
+                setColorFilter(pal.sub)
+                contentDescription = getString(R.string.more_actions)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                isFocusable = false
+            }, LinearLayout.LayoutParams(dp(36), dp(36)))
             addView(SahlUi.checkBadge(context, false).apply {
                 visibility = View.GONE
             }, LinearLayout.LayoutParams(dp(24), dp(24)))

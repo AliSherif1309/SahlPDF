@@ -26,6 +26,7 @@ class SettingsActivity : Activity() {
         const val FIT_MODE = "fit_mode"
         const val TWO_PAGE = "two_page"
         const val CROP_MARGINS = "crop_margins"
+        const val VOLUME_KEYS_TURN = "volume_keys_turn"
         const val TV_DEFAULTS_DONE = "tv_defaults_done"
 
         private const val REQ_EXPORT_BACKUP = 4101
@@ -194,6 +195,9 @@ class SettingsActivity : Activity() {
         reading.addView(divider())
         val keepScreenToggle = toggleRow(R.string.set_keep_screen, KEEP_SCREEN, true)
         reading.addView(keepScreenToggle)
+        reading.addView(divider())
+        val volumeKeysToggle = toggleRow(R.string.set_volume_keys, VOLUME_KEYS_TURN, false)
+        reading.addView(volumeKeysToggle)
         content.addView(reading)
 
         refreshReadingUi = {
@@ -204,6 +208,7 @@ class SettingsActivity : Activity() {
             val themeIdx = sp.getInt(READING_THEME, if (sp.getBoolean(NIGHT, false)) 1 else 0).coerceIn(0, 3)
             themeSub.text = themeLabels[themeIdx]
             keepScreenToggle.setChecked(sp.getBoolean(KEEP_SCREEN, true), animate = false)
+            volumeKeysToggle.setChecked(sp.getBoolean(VOLUME_KEYS_TURN, false), animate = false)
         }
 
         val tools = card()

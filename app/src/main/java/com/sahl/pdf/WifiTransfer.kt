@@ -101,9 +101,9 @@ class WifiTransfer(
                     return
                 }
                 val arr = JSONArray()
-                for ((idx, item) in listDownloadable().withIndex()) {
+                for (item in listDownloadable()) {
                     arr.put(JSONObject().apply {
-                        put("id", idx)
+                        put("id", item.id)
                         put("name", item.name)
                         put("size", item.size)
                     })
@@ -117,9 +117,10 @@ class WifiTransfer(
                     respond(s, "403 Forbidden", "text/plain; charset=utf-8", "Wrong code / الرمز غير صحيح".toByteArray())
                     return
                 }
-                val id = query["id"]?.toIntOrNull()
+                val reqId = query["id"]
                 val items = listDownloadable()
-                val item = if (id != null && id in items.indices) items[id] else null
+                val item = items.firstOrNull { it.id == reqId }
+                    ?: reqId?.toIntOrNull()?.let { idx -> if (idx in items.indices) items[idx] else null }
                 if (item == null) {
                     respond(s, "404 Not Found", "text/plain; charset=utf-8", "Not found".toByteArray())
                     return
@@ -150,7 +151,12 @@ class WifiTransfer(
         }
     }
 
-    private data class DownloadItem(val name: String, val size: Long, val file: File?, val uri: Uri?)
+    private data class DownloadItem(val id: String, val name: String, val size: Long, val file: File?, val uri: Uri?)
+
+    private fun stableId(name: String, size: Long): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-1").digest("$name|$size".toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
 
     private fun listDownloadable(): List<DownloadItem> {
         val out = ArrayList<DownloadItem>()
@@ -161,7 +167,7 @@ class WifiTransfer(
             if (f != null && !f.exists()) continue
             val sz = if (f != null) f.length() else b.size
             if (seenNames.add(b.name)) {
-                out += DownloadItem(b.name, sz, f, u)
+                out += DownloadItem(stableId(b.name, sz), b.name, sz, f, u)
             }
         }
         val dir = targetDir()
@@ -169,7 +175,7 @@ class WifiTransfer(
             ?.sortedByDescending { it.lastModified() }
             ?.forEach { f ->
                 if (seenNames.add(f.name)) {
-                    out += DownloadItem(f.name, f.length(), f, Uri.fromFile(f))
+                    out += DownloadItem(stableId(f.name, f.length()), f.name, f.length(), f, Uri.fromFile(f))
                 }
             }
         return out
@@ -188,10 +194,9 @@ class WifiTransfer(
             return
         }
         ins.use { src ->
-            val safeName = item.name.replace("\"", "_")
             val lenLine = if (item.size > 0L) "Content-Length: ${item.size}\r\n" else ""
             val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n" +
-                "Content-Disposition: attachment; filename=\"$safeName\"\r\n" +
+                "Content-Disposition: ${contentDisposition(item.name)}\r\n" +
                 lenLine + "Connection: close\r\n\r\n"
             val os = s.getOutputStream()
             os.write(hdr.toByteArray(Charsets.ISO_8859_1))
@@ -298,7 +303,7 @@ class WifiTransfer(
             val ifaces = NetworkInterface.getNetworkInterfaces()
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
+                if (!iface.isUp || iface.isLoopback || !isLanInterfaceName(iface.name)) continue
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val a = addrs.nextElement()
@@ -318,18 +323,25 @@ class WifiTransfer(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sahl PDF · سهل PDF</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#0b110f;color:#fff;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;gap:18px}
-.card{max-width:460px;width:100%;background:#131c19;border-radius:20px;padding:24px;box-sizing:border-box;border:1px solid #22302b}
+body{font-family:system-ui,-apple-system,sans-serif;background:#0b110f;color:#fff;margin:0;padding:20px;display:flex;flex-direction:column;align-items:center;gap:16px}
+.card{max-width:480px;width:100%;background:#131c19;border-radius:20px;padding:22px;box-sizing:border-box;border:1px solid #22302b}
 h1{margin:0 0 6px;font-size:22px;color:#f5c84c}
 h2{margin:0 0 8px;font-size:17px;color:#f5c84c}
-p{color:#9aa3ab;font-size:14px;margin:0 0 14px}
-label{display:block;font-size:14px;margin:14px 0 6px}
-input[type=text],input[type=file]{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid #2b3035;background:#0b110f;color:#fff;font-size:16px}
+p{color:#9aa3ab;font-size:14px;margin:0 0 12px}
+label{display:block;font-size:13.5px;margin:12px 0 6px;color:#d6e0dc}
+input[type=text],input[type=search]{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid #2b3035;background:#0b110f;color:#fff;font-size:15px}
+.drop{border:2px dashed #2d423a;border-radius:14px;padding:18px;text-align:center;cursor:pointer;background:#0e1613;transition:.15s}
+.drop.over{border-color:#f5c84c;background:#162620}
+.drop small{display:block;color:#9aa3ab;margin-top:6px;font-size:12.5px}
+.bar{height:8px;background:#1d2b26;border-radius:6px;overflow:hidden;margin-top:12px;display:none}
+.bar>div{height:100%;width:0%;background:linear-gradient(90deg,#0e6b4e,#f5c84c);transition:width .1s}
 button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:14px;background:#0e6b4e;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer}
 button.sec{background:#1b2823;border:1px solid #2d423a}
-#st{margin-top:14px;font-size:14px;color:#f5c84c;min-height:20px}
+#st{margin-top:12px;font-size:14px;color:#f5c84c;min-height:20px}
 .file-row{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;margin-top:8px;background:#0b110f;border-radius:12px;border:1px solid #22302b;gap:10px}
-.file-name{font-size:14px;word-break:break-word;flex:1}
+.file-meta{flex:1;min-width:0}
+.file-name{font-size:14px;word-break:break-word;display:block}
+.file-sz{font-size:12px;color:#8fa19a}
 .dl-btn{background:#0e6b4e;color:#fff;text-decoration:none;padding:7px 12px;border-radius:10px;font-size:13px;font-weight:700;white-space:nowrap}
 </style>
 </head>
@@ -341,7 +353,12 @@ button.sec{background:#1b2823;border:1px solid #2d423a}
 <label>6-digit code / الرمز المكون من 6 أرقام</label>
 <input type="text" id="pin" name="code" inputmode="numeric" maxlength="6" required placeholder="000000">
 <label>PDF files / ملفات PDF</label>
-<input type="file" name="pdf" accept="application/pdf,.pdf" multiple required>
+<div class="drop" id="drop">
+  <strong>Drop PDFs here or click to choose / اسحب ملفات PDF هنا أو انقر للاختيار</strong>
+  <small id="picked">No file selected / لم يتم اختيار ملف</small>
+  <input type="file" id="fileIn" name="pdf" accept="application/pdf,.pdf" multiple style="display:none">
+</div>
+<div class="bar" id="progWrap"><div id="prog"></div></div>
 <button type="submit">Send / إرسال</button>
 </form>
 <div id="st"></div>
@@ -349,24 +366,93 @@ button.sec{background:#1b2823;border:1px solid #2d423a}
 <div class="card">
 <h2>Device Library / مكتبة الجهاز</h2>
 <p>Browse and download PDFs from this device / تصفح وحمّل الملفات من هذا الجهاز</p>
+<input type="search" id="filter" placeholder="Filter files… / تصفية الملفات…" style="margin-bottom:8px;display:none">
 <button type="button" class="sec" id="loadBtn">Load Files / عرض الملفات</button>
 <div id="files"></div>
 </div>
 <script>
 const pinInput = document.getElementById('pin');
+const fileIn = document.getElementById('fileIn');
+const drop = document.getElementById('drop');
+const picked = document.getElementById('picked');
+const progWrap = document.getElementById('progWrap');
+const prog = document.getElementById('prog');
+const filterIn = document.getElementById('filter');
+let allFiles = [];
+
 const qCode = new URLSearchParams(location.search).get('code');
 if (qCode) pinInput.value = qCode;
 
-document.getElementById('f').onsubmit = async (e) => {
+function fmtSize(b) {
+  if (!b || b <= 0) return '';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+}
+function showPicked() {
+  const n = fileIn.files.length;
+  picked.textContent = n ? Array.from(fileIn.files).map(f => f.name).join(', ') : 'No file selected / لم يتم اختيار ملف';
+}
+drop.onclick = () => fileIn.click();
+fileIn.onchange = showPicked;
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  if (e.dataTransfer.files && e.dataTransfer.files.length) { fileIn.files = e.dataTransfer.files; showPicked(); }
+};
+
+document.getElementById('f').onsubmit = (e) => {
   e.preventDefault();
   const st = document.getElementById('st');
+  if (!fileIn.files.length) { st.textContent = 'Select a PDF first / اختر ملف PDF أولاً'; return; }
   st.textContent = 'Sending… / جارٍ الإرسال…';
-  try {
-    const res = await fetch('/upload', { method: 'POST', body: new FormData(e.target) });
-    st.textContent = await res.text();
-    if (res.ok) e.target.querySelector('input[type=file]').value = '';
-  } catch (err) { st.textContent = 'Error / خطأ: ' + err; }
+  progWrap.style.display = 'block';
+  prog.style.width = '0%';
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/upload');
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable) prog.style.width = Math.round(ev.loaded * 100 / ev.total) + '%';
+  };
+  xhr.onload = () => {
+    st.textContent = xhr.responseText;
+    prog.style.width = xhr.status === 200 ? '100%' : '0%';
+    if (xhr.status === 200) { fileIn.value = ''; showPicked(); loadFiles(); }
+  };
+  xhr.onerror = () => { st.textContent = 'Error / خطأ'; };
+  xhr.send(new FormData(e.target));
 };
+
+function renderFiles() {
+  const c = pinInput.value.trim();
+  const q = filterIn.value.trim().toLowerCase();
+  const box = document.getElementById('files');
+  const shown = q ? allFiles.filter(f => f.name.toLowerCase().includes(q)) : allFiles;
+  if (!shown.length) { box.textContent = 'No PDFs / لا توجد ملفات'; return; }
+  box.innerHTML = '';
+  for (const item of shown) {
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    const meta = document.createElement('div');
+    meta.className = 'file-meta';
+    const span = document.createElement('span');
+    span.className = 'file-name';
+    span.textContent = item.name;
+    const sz = document.createElement('span');
+    sz.className = 'file-sz';
+    sz.textContent = fmtSize(item.size);
+    meta.appendChild(span);
+    if (sz.textContent) meta.appendChild(sz);
+    const a = document.createElement('a');
+    a.className = 'dl-btn';
+    a.href = '/download?code=' + encodeURIComponent(c) + '&id=' + encodeURIComponent(item.id);
+    a.textContent = 'Download / تحميل';
+    row.appendChild(meta);
+    row.appendChild(a);
+    box.appendChild(row);
+  }
+}
+filterIn.oninput = renderFiles;
 
 async function loadFiles() {
   const c = pinInput.value.trim();
@@ -376,23 +462,9 @@ async function loadFiles() {
   try {
     const res = await fetch('/api/files?code=' + encodeURIComponent(c));
     if (!res.ok) { box.textContent = await res.text(); return; }
-    const list = await res.json();
-    if (!list.length) { box.textContent = 'No PDFs / لا توجد ملفات'; return; }
-    box.innerHTML = '';
-    for (const item of list) {
-      const row = document.createElement('div');
-      row.className = 'file-row';
-      const span = document.createElement('span');
-      span.className = 'file-name';
-      span.textContent = item.name;
-      const a = document.createElement('a');
-      a.className = 'dl-btn';
-      a.href = '/download?code=' + encodeURIComponent(c) + '&id=' + item.id;
-      a.textContent = 'Download / تحميل';
-      row.appendChild(span);
-      row.appendChild(a);
-      box.appendChild(row);
-    }
+    allFiles = await res.json();
+    filterIn.style.display = allFiles.length > 3 ? 'block' : 'none';
+    renderFiles();
   } catch (err) { box.textContent = 'Error / خطأ: ' + err; }
 }
 document.getElementById('loadBtn').onclick = loadFiles;
@@ -408,6 +480,25 @@ if (qCode) loadFiles();
 
     companion object {
         private val HEADER_END = "\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+
+        /** Filters out cellular/VPN interfaces so LAN Wi-Fi/Ethernet IP is preferred. */
+        internal fun isLanInterfaceName(name: String?): Boolean {
+            val n = name?.lowercase().orEmpty()
+            return !(n.startsWith("rmnet") ||
+                n.startsWith("ccmni") ||
+                n.startsWith("pdp") ||
+                n.startsWith("tun") ||
+                n.startsWith("ppp"))
+        }
+
+        /** Builds an RFC 5987 Content-Disposition header so Arabic/Unicode PDF filenames download intact. */
+        internal fun contentDisposition(fileName: String): String {
+            val ascii = fileName.map { ch ->
+                if (ch.code in 0x20..0x7E && ch != '"' && ch != '\\' && ch != ';') ch else '_'
+            }.joinToString("").trim().ifBlank { "document.pdf" }
+            val utf8 = java.net.URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+            return "attachment; filename=\"$ascii\"; filename*=UTF-8''$utf8"
+        }
 
         /**
          * Streams a `multipart/form-data` request body directly to temp files on disk using a

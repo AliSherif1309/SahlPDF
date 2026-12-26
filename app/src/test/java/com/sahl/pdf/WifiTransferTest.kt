@@ -51,4 +51,18 @@ class WifiTransferTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun lanInterfaceFilterAndUnicodeContentDisposition() {
+        assertEquals(true, WifiTransfer.isLanInterfaceName("wlan0"))
+        assertEquals(true, WifiTransfer.isLanInterfaceName("eth0"))
+        assertEquals(false, WifiTransfer.isLanInterfaceName("rmnet_data0"))
+        assertEquals(false, WifiTransfer.isLanInterfaceName("tun0"))
+        assertEquals(false, WifiTransfer.isLanInterfaceName("ccmni1"))
+
+        val header = WifiTransfer.contentDisposition("كتاب التوحيد.pdf")
+        assertEquals(true, header.startsWith("attachment; filename=\""))
+        assertEquals(true, header.contains("filename*=UTF-8''"))
+        assertEquals(true, header.contains("%20"))
+    }
 }

@@ -180,4 +180,21 @@ class LibraryUriAndKeyTest {
             Library.resolveKey(dupes, null, "content://media/1", "Book.pdf", 1300L) { it == "Book.pdf|1000" },
         )
     }
+
+    @Test fun sortItemsFloatsPinnedFirstAcrossAllSortOrders() {
+        data class Entry(val name: String, val size: Long, val date: Long, val prog: Float, val pinned: Boolean)
+        val items = listOf(
+            Entry("Zebra.pdf", 500L, 100L, 0.9f, pinned = false),
+            Entry("أحمد.pdf", 100L, 50L, 0.2f, pinned = true),
+            Entry("Alpha.pdf", 900L, 300L, 0.5f, pinned = false),
+        )
+        val byRecent = Library.sortItems(items, Library.SortOrder.RECENT, { it.pinned }, { it.name }, { it.size }, { it.date }, { it.prog })
+        assertEquals(listOf("أحمد.pdf", "Alpha.pdf", "Zebra.pdf"), byRecent.map { it.name })
+
+        val bySize = Library.sortItems(items, Library.SortOrder.SIZE_DESC, { it.pinned }, { it.name }, { it.size }, { it.date }, { it.prog })
+        assertEquals(listOf("أحمد.pdf", "Alpha.pdf", "Zebra.pdf"), bySize.map { it.name })
+
+        val byProgress = Library.sortItems(items, Library.SortOrder.PROGRESS_DESC, { it.pinned }, { it.name }, { it.size }, { it.date }, { it.prog })
+        assertEquals(listOf("أحمد.pdf", "Zebra.pdf", "Alpha.pdf"), byProgress.map { it.name })
+    }
 }

@@ -249,6 +249,7 @@ object PdfBackup {
         )
         merged[SettingsActivity.NIGHT] = nightLegacy
         merged[SettingsActivity.KEEP_SCREEN] = sp.getBoolean(SettingsActivity.KEEP_SCREEN, true)
+        merged[SettingsActivity.VOLUME_KEYS_TURN] = sp.getBoolean(SettingsActivity.VOLUME_KEYS_TURN, false)
         merged[SettingsActivity.REFLOW_TEXT_SP] = sp.getFloat(SettingsActivity.REFLOW_TEXT_SP, 17f)
         for ((k, v) in sp.all) {
             if (!merged.containsKey(k)) {
