@@ -18,6 +18,7 @@ class PdfToolsHubTest {
                 SettingsActivity.CROP_MARGINS to false,
                 SettingsActivity.READING_THEME to 3,
                 SettingsActivity.KEEP_SCREEN to true,
+                SettingsActivity.VOLUME_KEYS_TURN to true,
                 SettingsActivity.REFLOW_TEXT_SP to 19.5f,
                 "custom_long_pref" to 9_876_543_210L,
                 "custom_string_pref" to "emerald-mode",
@@ -33,7 +34,7 @@ class PdfToolsHubTest {
         val parsed = PdfBackup.parseAndValidate(json)
         assertTrue("Expected Valid parse result, got $parsed", parsed is PdfBackup.ParseResult.Valid)
         val valid = parsed as PdfBackup.ParseResult.Valid
-        assertEquals(10, valid.entryCount)
+        assertEquals(11, valid.entryCount)
 
         val restored = valid.prefsByFile.getValue(SettingsActivity.PREFS)
         assertEquals(2, restored[SettingsActivity.FLOW_MODE])
@@ -50,6 +51,7 @@ class PdfToolsHubTest {
 
         assertEquals(3, restored[SettingsActivity.READING_THEME])
         assertEquals(true, restored[SettingsActivity.KEEP_SCREEN])
+        assertEquals(true, restored[SettingsActivity.VOLUME_KEYS_TURN])
 
         val reflow = restored[SettingsActivity.REFLOW_TEXT_SP]
         assertTrue(reflow is Float)

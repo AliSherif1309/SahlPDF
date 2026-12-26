@@ -35,4 +35,10 @@ class EmbeddedAnnotationsTest {
             assertEquals(src[3], back[3], 1e-2f)
         }
     }
+
+    @Test
+    fun freeTextDaString_encodesRgbColor() {
+        assertEquals("/Helv 12.0 Tf 1.000 0.000 0.000 rg", EmbeddedAnnotations.freeTextDaString(0xFFFF0000.toInt()))
+        assertEquals("/Helv 14.0 Tf 0.000 0.502 1.000 rg", EmbeddedAnnotations.freeTextDaString(0xFF0080FF.toInt(), 14f))
+    }
 }

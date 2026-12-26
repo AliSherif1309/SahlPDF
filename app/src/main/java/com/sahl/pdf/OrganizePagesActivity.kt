@@ -394,6 +394,7 @@ class OrganizePagesActivity : Activity() {
                     pendingTreeMode = TreeMode.EXPORT_IMAGES
                     pickOutputFolder()
                 },
+                SahlUi.SheetItem(getString(R.string.duplicate_pages)) { duplicateSelected() },
                 SahlUi.SheetItem(getString(R.string.reverse_order)) {
                     pages.reverse()
                     selected.clear()
@@ -402,6 +403,28 @@ class OrganizePagesActivity : Activity() {
                 },
             ),
         )
+    }
+
+    private fun duplicateSelected() {
+        if (selected.isEmpty()) {
+            Toast.makeText(this, R.string.select_pages_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val toDup = selected.sorted()
+        val nextSel = LinkedHashSet<Int>()
+        var offset = 0
+        for (pos in toDup) {
+            val idx = pos + offset
+            if (idx in pages.indices) {
+                pages.add(idx + 1, pages[idx].copy())
+                nextSel += idx + 1
+                offset++
+            }
+        }
+        selected.clear()
+        selected += nextSel
+        updateHeader()
+        (grid.adapter as BaseAdapter).notifyDataSetChanged()
     }
 
     private fun askCompressLevel() {

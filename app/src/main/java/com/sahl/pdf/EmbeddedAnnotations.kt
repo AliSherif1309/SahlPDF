@@ -144,6 +144,13 @@ object EmbeddedAnnotations {
         return PDColor(floatArrayOf(r, g, b), PDDeviceRGB.INSTANCE)
     }
 
+    internal fun freeTextDaString(color: Int, fontSizePt: Float = 12f): String {
+        val r = ((color ushr 16) and 0xFF) / 255f
+        val g = ((color ushr 8) and 0xFF) / 255f
+        val b = (color and 0xFF) / 255f
+        return String.format(java.util.Locale.US, "/Helv %.1f Tf %.3f %.3f %.3f rg", fontSizePt, r, g, b)
+    }
+
     /** Loads all interactive/commented native PDF annotations and AcroForm fields in a single pass. */
     fun loadAll(c: Context, uri: Uri, password: String? = null): LoadedEmbedded {
         ensureInit(c)
@@ -388,8 +395,15 @@ object EmbeddedAnnotations {
                         "arrow" -> {
                             val (px1, py1) = fromNormPoint(sh.x1, sh.y1, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
                             val (px2, py2) = fromNormPoint(sh.x2, sh.y2, box.lowerLeftX, box.lowerLeftY, box.upperRightX, box.upperRightY, rot)
+                            val pad = max(12f, border.width * 4f)
+                            val arrowRect = PDRectangle(
+                                min(px1, px2) - pad,
+                                min(py1, py2) - pad,
+                                max(4f, kotlin.math.abs(px2 - px1)) + pad * 2f,
+                                max(4f, kotlin.math.abs(py2 - py1)) + pad * 2f,
+                            )
                             val line = PDAnnotationLine().apply {
-                                rectangle = rect
+                                rectangle = arrowRect
                                 line = floatArrayOf(px1, py1, px2, py2)
                                 endPointEndingStyle = PDAnnotationLine.LE_OPEN_ARROW
                                 color = toPdColor(sh.color)
@@ -401,7 +415,7 @@ object EmbeddedAnnotations {
                         "text" -> {
                             val ft = PDAnnotationMarkup().apply {
                                 cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_FREETEXT)
-                                cosObject.setString(COSName.DA, "/Helv 12 Tf 0 0 0 rg")
+                                cosObject.setString(COSName.DA, freeTextDaString(sh.color))
                                 rectangle = rect
                                 contents = sh.text
                                 color = toPdColor(sh.color)
@@ -422,7 +436,7 @@ object EmbeddedAnnotations {
                     if (sig.stampText.isNotBlank()) {
                         val stamp = PDAnnotationMarkup().apply {
                             cosObject.setName(COSName.SUBTYPE, PDAnnotationMarkup.SUB_TYPE_FREETEXT)
-                            cosObject.setString(COSName.DA, "/Helv 12 Tf 0 0 0 rg")
+                            cosObject.setString(COSName.DA, freeTextDaString(sig.color))
                             rectangle = rect
                             contents = sig.stampText
                             color = toPdColor(sig.color)

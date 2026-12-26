@@ -79,8 +79,51 @@ object Library {
 
     fun remove(c: Context, key: String) {
         save(c, all(c).filter { it.key != key })
+        unpin(c, key)
         thumb(c, key).delete()
         recentPdfDir(c, key).deleteRecursively()
+    }
+
+    // ---- pinned / favorites ------------------------------------------------------------
+
+    enum class SortOrder { RECENT, NAME_ASC, SIZE_DESC, PROGRESS_DESC }
+
+    fun pinnedKeys(c: Context): Set<String> =
+        prefs(c).getStringSet("pinned_keys", emptySet())?.toSet() ?: emptySet()
+
+    fun isPinned(c: Context, key: String): Boolean = key in pinnedKeys(c)
+
+    fun togglePin(c: Context, key: String): Boolean {
+        val cur = HashSet(pinnedKeys(c))
+        val added = if (cur.contains(key)) { cur.remove(key); false } else { cur.add(key); true }
+        prefs(c).edit().putStringSet("pinned_keys", cur).apply()
+        return added
+    }
+
+    private fun unpin(c: Context, key: String) {
+        val cur = pinnedKeys(c)
+        if (key !in cur) return
+        val next = HashSet(cur).apply { remove(key) }
+        prefs(c).edit().putStringSet("pinned_keys", next).apply()
+    }
+
+    /** Pure sort helper for unit testing and MainActivity list sorting (pinned items float first). */
+    fun <T> sortItems(
+        items: List<T>,
+        order: SortOrder,
+        isPinned: (T) -> Boolean,
+        nameOf: (T) -> String,
+        sizeOf: (T) -> Long,
+        dateOf: (T) -> Long,
+        progressOf: (T) -> Float,
+    ): List<T> {
+        val cmp = when (order) {
+            SortOrder.RECENT -> compareByDescending<T> { isPinned(it) }.thenByDescending { dateOf(it) }
+            SortOrder.NAME_ASC -> compareByDescending<T> { isPinned(it) }.thenBy { ArabicSearch.normalize(nameOf(it)) }
+            SortOrder.SIZE_DESC -> compareByDescending<T> { isPinned(it) }.thenByDescending { sizeOf(it) }
+            SortOrder.PROGRESS_DESC -> compareByDescending<T> { isPinned(it) }.thenByDescending { progressOf(it) }.thenByDescending { dateOf(it) }
+        }
+        return items.sortedWith(cmp)
     }
 
     fun thumb(c: Context, key: String): File {
@@ -396,6 +439,13 @@ object Library {
         saveAnnotations(c, docKey, annotations(c, docKey).filter { it.id != id })
     }
 
+    fun restoreAnnotation(c: Context, docKey: String, entry: AnnotationEntry): List<AnnotationEntry> {
+        val cur = annotations(c, docKey)
+        val next = if (cur.any { it.id == entry.id }) cur else cur + entry
+        saveAnnotations(c, docKey, next)
+        return next
+    }
+
     // ---- freehand ink strokes ----------------------------------------------------------
 
     data class InkStroke(
@@ -451,6 +501,13 @@ object Library {
 
     fun removeInk(c: Context, docKey: String, id: String): List<InkStroke> {
         val next = inks(c, docKey).filter { it.id != id }
+        saveInks(c, docKey, next)
+        return next
+    }
+
+    fun restoreInk(c: Context, docKey: String, stroke: InkStroke): List<InkStroke> {
+        val cur = inks(c, docKey)
+        val next = if (cur.any { it.id == stroke.id }) cur else cur + stroke
         saveInks(c, docKey, next)
         return next
     }
@@ -533,6 +590,19 @@ object Library {
 
     fun removeShape(c: Context, docKey: String, id: String): List<ShapeEntry> {
         val next = shapes(c, docKey).filter { it.id != id }
+        saveShapes(c, docKey, next)
+        return next
+    }
+
+    fun restoreShape(c: Context, docKey: String, shape: ShapeEntry): List<ShapeEntry> {
+        val cur = shapes(c, docKey)
+        val next = if (cur.any { it.id == shape.id }) cur else cur + shape
+        saveShapes(c, docKey, next)
+        return next
+    }
+
+    fun updateShapeColor(c: Context, docKey: String, id: String, color: Int): List<ShapeEntry> {
+        val next = shapes(c, docKey).map { if (it.id == id) it.copy(color = color) else it }
         saveShapes(c, docKey, next)
         return next
     }
@@ -670,6 +740,13 @@ object Library {
 
     fun removeSignature(c: Context, docKey: String, id: String): List<SignaturePlacement> {
         val next = signatures(c, docKey).filter { it.id != id }
+        saveSignatures(c, docKey, next)
+        return next
+    }
+
+    fun restoreSignature(c: Context, docKey: String, sig: SignaturePlacement): List<SignaturePlacement> {
+        val cur = signatures(c, docKey)
+        val next = if (cur.any { it.id == sig.id }) cur else cur + sig
         saveSignatures(c, docKey, next)
         return next
     }

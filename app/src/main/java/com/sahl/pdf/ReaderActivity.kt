@@ -64,11 +64,47 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private lateinit var searchCount: TextView
     private lateinit var pageLabel: TextView
     private lateinit var pagePill: TextView
+    private lateinit var zoomPill: TextView
+    private lateinit var scrubberPreview: LinearLayout
+    private lateinit var scrubberThumb: ImageView
+    private lateinit var scrubberText: TextView
+    private var scrubberThumbGen = 0
+    private val navThumbCache = object : android.util.LruCache<Int, Bitmap>(6 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
+    }
     private lateinit var selectionBar: LinearLayout
     private lateinit var seek: SahlUi.SahlSlider
     private lateinit var navBackBtn: ImageView
     private lateinit var navFwdBtn: ImageView
     private lateinit var progress: ProgressBar
+    private var refreshAnnotateUiCallback: (() -> Unit)? = null
+    private val history = AnnotationHistory()
+    private var embeddedLoadGen = 0
+    private var volumeKeysTurn = false
+
+    private lateinit var autoScrollBar: LinearLayout
+    private lateinit var autoScrollPlayBtn: ImageView
+    private lateinit var autoScrollSpeedLabel: TextView
+    private var autoScrollActive = false
+    private var autoScrollPaused = false
+    private var autoScrollSpeedDpPerSec = 42f
+    private var autoScrollLastNs = 0L
+    private val autoScrollFrame = object : Runnable {
+        override fun run() {
+            if (!autoScrollActive || autoScrollPaused || isFinishing || isDestroyed) return
+            val now = System.nanoTime()
+            val dt = if (autoScrollLastNs == 0L) 0.016f else ((now - autoScrollLastNs) / 1_000_000_000f).coerceIn(0.001f, 0.1f)
+            autoScrollLastNs = now
+            val dy = autoScrollSpeedDpPerSec * resources.displayMetrics.density * dt
+            val more = pdfView.scrollByContinuous(dy)
+            if (more) {
+                pdfView.postOnAnimation(this)
+            } else {
+                autoScrollPaused = true
+                updateAutoScrollUi()
+            }
+        }
+    }
 
     private var doc: PdfDoc? = null
     @Volatile private var bgDoc: PdfDoc? = null
@@ -139,6 +175,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     private val prefs by lazy { getSharedPreferences(SettingsActivity.PREFS, MODE_PRIVATE) }
     private val hidePill = Runnable { pagePill.animate().alpha(0f).setDuration(250).start() }
+    private val hideZoomPill = Runnable {
+        zoomPill.animate().alpha(0f).setDuration(250).withEndAction { zoomPill.visibility = View.GONE }.start()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -189,6 +228,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val themeIdx = prefs.getInt(SettingsActivity.READING_THEME, if (nightLegacy) 1 else 0).coerceIn(0, 3)
         applyReadingTheme(PdfView.ReadingTheme.entries[themeIdx], save = false)
         reflowTextSp = prefs.getFloat(SettingsActivity.REFLOW_TEXT_SP, 17f).coerceIn(13f, 28f)
+        volumeKeysTurn = prefs.getBoolean(SettingsActivity.VOLUME_KEYS_TURN, false)
         if (prefs.getBoolean(SettingsActivity.KEEP_SCREEN, true)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -285,8 +325,6 @@ class ReaderActivity : Activity(), PdfView.Listener {
         topBar.addView(icon(R.drawable.ic_annotate, R.string.annotate) { toggleAnnotateBar() })
         bookmarkBtn = icon(R.drawable.ic_bookmark, R.string.bookmark_add) { toggleCurrentBookmark() }
         topBar.addView(bookmarkBtn)
-        topBar.addView(icon(R.drawable.ic_toc, R.string.contents) { showContents() })
-        topBar.addView(icon(R.drawable.ic_night, R.string.night_pages) { toggleNight() })
         topBar.addView(icon(R.drawable.ic_sahl_more, R.string.settings_title) { showMenu(it) })
         topContainer.addView(topBar, LinearLayout.LayoutParams(-1, -2))
 
@@ -354,10 +392,18 @@ class ReaderActivity : Activity(), PdfView.Listener {
         seek = SahlUi.SahlSlider(this).apply {
             setOnChangeListener(object : SahlUi.SahlSlider.OnChangeListener {
                 override fun onProgressChanged(progress: Int, fromUser: Boolean) {
-                    if (fromUser) { pdfView.goTo(progress); updateLabel(progress) }
+                    if (fromUser) {
+                        pdfView.goTo(progress)
+                        updateLabel(progress)
+                        showScrubberPreview(progress)
+                    }
                 }
-                override fun onStartTracking() { seekStartPage = pdfView.page }
+                override fun onStartTracking() {
+                    seekStartPage = pdfView.page
+                    showScrubberPreview(pdfView.page)
+                }
                 override fun onStopTracking() {
+                    hideScrubberPreview()
                     val from = seekStartPage
                     seekStartPage = -1
                     if (from >= 0 && from != pdfView.page) {
@@ -386,13 +432,17 @@ class ReaderActivity : Activity(), PdfView.Listener {
         ) { click() }
         navBackBtn = navIconBtn(R.drawable.ic_undo, R.string.jump_back) { jumpHistoryBack() }
         navFwdBtn = navIconBtn(R.drawable.ic_redo, R.string.jump_forward) { jumpHistoryForward() }
-        navRow.addView(navBackBtn, LinearLayout.LayoutParams(dp(44), dp(34)).apply { marginEnd = dp(8) })
-        navRow.addView(navFwdBtn, LinearLayout.LayoutParams(dp(44), dp(34)))
+        navRow.addView(navBackBtn, LinearLayout.LayoutParams(dp(42), dp(34)).apply { marginEnd = dp(6) })
+        navRow.addView(navFwdBtn, LinearLayout.LayoutParams(dp(42), dp(34)).apply { marginEnd = dp(6) })
+        navRow.addView(navIconBtn(R.drawable.ic_toc, R.string.navigator_title) { showNavigator(0) },
+            LinearLayout.LayoutParams(dp(42), dp(34)).apply { marginEnd = dp(6) })
+        navRow.addView(navIconBtn(R.drawable.ic_night, R.string.reading_theme) { toggleNight() },
+            LinearLayout.LayoutParams(dp(42), dp(34)))
         navRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
         navRow.addView(navIconBtn(R.drawable.ic_chevron_prev, R.string.prev_page) { stepOnePage(-1) },
-            LinearLayout.LayoutParams(dp(44), dp(34)).apply { marginEnd = dp(8) })
+            LinearLayout.LayoutParams(dp(42), dp(34)).apply { marginEnd = dp(6) })
         navRow.addView(navIconBtn(R.drawable.ic_chevron_next, R.string.next_page) { stepOnePage(1) },
-            LinearLayout.LayoutParams(dp(44), dp(34)))
+            LinearLayout.LayoutParams(dp(42), dp(34)))
         bottomBar.addView(navRow)
         updateNavButtons()
 
@@ -404,6 +454,51 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }
         root.addView(pagePill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = dp(24)
+        })
+
+        zoomPill = SahlUi.statusPill(this, "100%", Color.parseColor("#DD0F1715"), Color.parseColor("#E2C25B"), Color.parseColor("#44E2C25B")).apply {
+            visibility = View.GONE
+            alpha = 0f
+            contentDescription = getString(R.string.reset_zoom)
+            setOnClickListener {
+                pdfView.animateZoom(1f)
+                removeCallbacks(hideZoomPill)
+                visibility = View.GONE
+            }
+        }
+        root.addView(zoomPill, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(64)
+            marginEnd = dp(14)
+        })
+
+        scrubberPreview = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = Ui.rounded(Color.parseColor("#EB0F1715"), dp(16).toFloat(), dp(1), Color.parseColor("#55E2C25B"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            visibility = View.GONE
+        }
+        scrubberThumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = Ui.rounded(Color.WHITE, dp(8).toFloat())
+            clipToOutline = true
+        }
+        scrubberPreview.addView(scrubberThumb, LinearLayout.LayoutParams(dp(92), dp(126)))
+        scrubberText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        }
+        scrubberPreview.addView(scrubberText)
+        root.addView(scrubberPreview, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = dp(112)
+        })
+
+        autoScrollBar = buildAutoScrollBar()
+        root.addView(autoScrollBar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = dp(86)
         })
 
         val highlightColors = intArrayOf(
@@ -502,6 +597,21 @@ class ReaderActivity : Activity(), PdfView.Listener {
             topContainer.setPadding(left, top, right, 0)
             bottomBar.setPadding(dp(16) + left, dp(6), dp(8) + right, dp(6) + bottom)
             reflowOverlay.setPadding(left, top, right, bottom)
+            (zoomPill.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = dp(64) + top
+                marginEnd = dp(14) + right
+            }
+            (pagePill.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(24) + bottom
+            (scrubberPreview.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(112) + bottom
+            (autoScrollBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(86) + bottom
+            (selectionBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(72) + bottom
+            (ttsBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(86) + bottom
+            zoomPill.requestLayout()
+            pagePill.requestLayout()
+            scrubberPreview.requestLayout()
+            autoScrollBar.requestLayout()
+            selectionBar.requestLayout()
+            ttsBar.requestLayout()
             insets
         }
         setContentView(root)
@@ -657,6 +767,8 @@ class ReaderActivity : Activity(), PdfView.Listener {
         doc = d
         val saved = Library.get(this, key)
         val start = saved?.page?.coerceIn(0, d.pageCount - 1) ?: 0
+        navThumbCache.evictAll()
+        history.clear()
         seek.max = d.pageCount - 1
         pdfView.setDocument(d, start)
         pdfView.setAnnotations(Library.annotations(this, key))
@@ -691,26 +803,31 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun reloadEmbeddedAnnotations() {
         val targetUri = uri
         val pwd = docPassword
-        Thread {
+        val gen = ++embeddedLoadGen
+        Thread({
             val all = try { EmbeddedAnnotations.loadAll(this, targetUri, pwd) } catch (_: Throwable) {
                 LoadedEmbedded(emptyList(), emptyList())
             }
+            if (gen != embeddedLoadGen || isDestroyed) return@Thread
             val loaded = all.annotations
             val fields = all.formFields
             val textSubtypes = setOf("Highlight", "Underline", "StrikeOut", "Squiggly")
-            val needSnippet = loaded.withIndex().filter { (_, ea) -> ea.contents.isBlank() && ea.subtype in textSubtypes }.take(250)
-            if (doc != null && needSnippet.isNotEmpty()) {
+            val needIndices = loaded.withIndex()
+                .filter { (_, ea) -> ea.contents.isBlank() && ea.subtype in textSubtypes }
+                .take(250)
+                .mapTo(HashSet()) { it.index }
+            if (doc != null && needIndices.isNotEmpty()) {
                 renderer.call({
                     val cur = bgDoc ?: return@call loaded
                     loaded.mapIndexed { idx, ea ->
-                        if (ea.contents.isBlank() && ea.subtype in textSubtypes && needSnippet.any { it.index == idx }) {
+                        if (idx in needIndices) {
                             val snip = cur.textInRect(ea.page, ea.bounds)
                             if (snip.isNotBlank()) ea.copy(snippet = snip) else ea
                         } else ea
                     }
                 }) { r ->
                     val enriched = r.getOrDefault(loaded)
-                    if (!isFinishing && uri == targetUri) {
+                    if (!isFinishing && gen == embeddedLoadGen && uri == targetUri) {
                         embeddedAnnotations = enriched
                         pdfView.setEmbeddedAnnotations(enriched)
                         formEditState.loadFromDisk(fields)
@@ -719,14 +836,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 }
             } else {
                 runOnUiThread {
-                    if (isFinishing || uri != targetUri) return@runOnUiThread
+                    if (isFinishing || gen != embeddedLoadGen || uri != targetUri) return@runOnUiThread
                     embeddedAnnotations = loaded
                     pdfView.setEmbeddedAnnotations(loaded)
                     formEditState.loadFromDisk(fields)
                     pdfView.setFormFields(formEditState.fields, formEditState.overriddenFieldNames())
                 }
             }
-        }.start()
+        }, "sahl-load-embedded").start()
     }
 
     private fun askPassword(wrong: Boolean) {
@@ -824,20 +941,338 @@ class ReaderActivity : Activity(), PdfView.Listener {
         Toast.makeText(this, if (added) R.string.bookmark_added else R.string.bookmark_removed, Toast.LENGTH_SHORT).show()
     }
 
-    private fun showBookmarks() {
-        val list = Library.bookmarks(this, key)
-        if (list.isEmpty()) {
-            Toast.makeText(this, R.string.no_bookmarks, Toast.LENGTH_SHORT).show()
+    private fun showBookmarks() = showNavigator(2)
+
+    private fun showContents() = showNavigator(1)
+
+    private fun showAnnotations() = showNavigator(3)
+
+    /**
+     * Unified 4-tab Document Navigator bottom sheet:
+     * 0 = Pages thumbnail grid, 1 = Contents (TOC), 2 = Bookmarks, 3 = Notes & Highlights (+ Export).
+     */
+    private fun showNavigator(initialTab: Int = 0) {
+        val d = doc ?: return
+        val pal = Palette(this)
+        var dlgRef: android.app.Dialog? = null
+        var activeTab = initialTab.coerceIn(0, 3)
+
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val tabLabels = listOf(
+            R.string.tab_pages,
+            R.string.tab_contents,
+            R.string.tab_bookmarks,
+            R.string.tab_notes,
+        )
+        val tabViews = ArrayList<TextView>(4)
+        val bodyHolder = FrameLayout(this)
+
+        fun styleTabs() {
+            for (i in tabViews.indices) {
+                val on = i == activeTab
+                Ui.focusable(
+                    tabViews[i],
+                    if (on) pal.accent else pal.surfaceAlt,
+                    dp(14).toFloat(),
+                    pal.gold,
+                )
+                tabViews[i].setTextColor(if (on) pal.onAccent else pal.text)
+                SahlUi.applyFont(tabViews[i], bold = on)
+            }
+        }
+
+        fun renderTab(tab: Int) {
+            activeTab = tab
+            styleTabs()
+            bodyHolder.removeAllViews()
+            when (tab) {
+                0 -> {
+                    val cols = if (resources.configuration.screenWidthDp >= 520) 4 else 3
+                    val curPage = pdfView.page
+                    val pageCount = d.pageCount
+                    val grid = android.widget.GridView(this).apply {
+                        numColumns = cols
+                        horizontalSpacing = dp(8)
+                        verticalSpacing = dp(8)
+                        clipToPadding = false
+                        setPadding(0, dp(2), 0, dp(8))
+                        adapter = object : android.widget.BaseAdapter() {
+                            override fun getCount() = pageCount
+                            override fun getItem(p: Int) = p
+                            override fun getItemId(p: Int) = p.toLong()
+                            override fun getView(p: Int, cv: View?, parent: android.view.ViewGroup): View {
+                                val cell = (cv as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    gravity = Gravity.CENTER_HORIZONTAL
+                                    setPadding(dp(5), dp(5), dp(5), dp(5))
+                                    addView(ImageView(context).apply {
+                                        scaleType = ImageView.ScaleType.FIT_CENTER
+                                        setBackgroundColor(Color.WHITE)
+                                    }, LinearLayout.LayoutParams(-1, dp(112)))
+                                    addView(TextView(context).apply {
+                                        textSize = 12f
+                                        SahlUi.applyFont(this, bold = true)
+                                        gravity = Gravity.CENTER
+                                        setPadding(0, dp(4), 0, 0)
+                                    })
+                                }
+                                val isCur = p == curPage
+                                cell.background = Ui.rounded(
+                                    pal.surfaceAlt,
+                                    dp(10).toFloat(),
+                                    if (isCur) dp(2) else dp(1),
+                                    if (isCur) pal.gold else pal.divider,
+                                )
+                                val img = cell.getChildAt(0) as ImageView
+                                val lbl = cell.getChildAt(1) as TextView
+                                lbl.text = "${p + 1}"
+                                lbl.setTextColor(if (isCur) pal.gold else pal.text)
+                                img.tag = p
+                                val cached = navThumbCache.get(p)
+                                if (cached != null) {
+                                    img.setImageBitmap(cached)
+                                } else {
+                                    img.setImageBitmap(null)
+                                    val wPx = dp(120)
+                                    renderer.call({ d.renderThumb(p, wPx) }) { res ->
+                                        val bmp = res.getOrNull() ?: return@call
+                                        navThumbCache.put(p, bmp)
+                                        if (img.tag == p) img.setImageBitmap(bmp)
+                                    }
+                                }
+                                return cell
+                            }
+                        }
+                        setOnItemClickListener { _, _, p, _ ->
+                            dlgRef?.dismiss()
+                            jumpToPage(p)
+                        }
+                    }
+                    grid.post { grid.setSelection((curPage - cols).coerceAtLeast(0)) }
+                    bodyHolder.addView(grid, FrameLayout.LayoutParams(-1, -1))
+                }
+                1 -> {
+                    val status = TextView(this).apply {
+                        text = getString(R.string.loading)
+                        textSize = 14f
+                        setTextColor(pal.sub)
+                        SahlUi.applyFont(this)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(16), dp(28), dp(16), dp(28))
+                    }
+                    bodyHolder.addView(status, FrameLayout.LayoutParams(-1, -1))
+                    renderer.call({ d.toc() }) { r ->
+                        if (activeTab != 1 || isFinishing) return@call
+                        val items = r.getOrDefault(emptyList())
+                        if (items.isEmpty()) {
+                            status.text = getString(R.string.no_contents)
+                            return@call
+                        }
+                        bodyHolder.removeAllViews()
+                        val lv = android.widget.ListView(this).apply {
+                            divider = null
+                            adapter = object : android.widget.BaseAdapter() {
+                                override fun getCount() = items.size
+                                override fun getItem(p: Int) = items[p]
+                                override fun getItemId(p: Int) = p.toLong()
+                                override fun getView(p: Int, cv: View?, parent: android.view.ViewGroup): View {
+                                    val tv = (cv as? TextView) ?: TextView(this@ReaderActivity).apply {
+                                        textSize = 14.5f
+                                        SahlUi.applyFont(this)
+                                        setPadding(dp(12), dp(11), dp(12), dp(11))
+                                    }
+                                    val entry = items[p]
+                                    tv.setTextColor(pal.text)
+                                    tv.text = "\u2003".repeat(entry.depth) + entry.title + "  ·  " + (entry.page + 1)
+                                    return tv
+                                }
+                            }
+                            setOnItemClickListener { _, _, p, _ ->
+                                dlgRef?.dismiss()
+                                jumpToPage(items[p].page)
+                            }
+                        }
+                        bodyHolder.addView(lv, FrameLayout.LayoutParams(-1, -1))
+                    }
+                }
+                2 -> {
+                    val list = Library.bookmarks(this, key).toMutableList()
+                    if (list.isEmpty()) {
+                        bodyHolder.addView(TextView(this).apply {
+                            text = getString(R.string.no_bookmarks)
+                            textSize = 14.5f
+                            setTextColor(pal.sub)
+                            SahlUi.applyFont(this)
+                            gravity = Gravity.CENTER
+                            setPadding(dp(16), dp(28), dp(16), dp(28))
+                        }, FrameLayout.LayoutParams(-1, -1))
+                    } else {
+                        val lv = android.widget.ListView(this).apply {
+                            divider = null
+                            adapter = object : android.widget.BaseAdapter() {
+                                override fun getCount() = list.size
+                                override fun getItem(p: Int) = list[p]
+                                override fun getItemId(p: Int) = p.toLong()
+                                override fun getView(p: Int, cv: View?, parent: android.view.ViewGroup): View {
+                                    val row = (cv as? LinearLayout) ?: LinearLayout(this@ReaderActivity).apply {
+                                        orientation = LinearLayout.HORIZONTAL
+                                        gravity = Gravity.CENTER_VERTICAL
+                                        setPadding(dp(12), dp(10), dp(6), dp(10))
+                                        addView(TextView(context).apply {
+                                            textSize = 15f
+                                            SahlUi.applyFont(this, bold = true)
+                                        }, LinearLayout.LayoutParams(0, -2, 1f))
+                                        addView(ImageView(context).apply {
+                                            setImageResource(R.drawable.ic_close)
+                                            setColorFilter(pal.sub)
+                                            contentDescription = getString(R.string.delete)
+                                            setPadding(dp(8), dp(8), dp(8), dp(8))
+                                            isFocusable = false
+                                        }, LinearLayout.LayoutParams(dp(36), dp(36)))
+                                    }
+                                    val bm = list[p]
+                                    (row.getChildAt(0) as TextView).apply {
+                                        setTextColor(pal.text)
+                                        text = getString(R.string.page_of, bm.page + 1, d.pageCount)
+                                    }
+                                    (row.getChildAt(1) as ImageView).setOnClickListener {
+                                        Library.removeBookmark(this@ReaderActivity, key, bm.page)
+                                        updateBookmarkIcon(pdfView.page)
+                                        renderTab(2)
+                                    }
+                                    return row
+                                }
+                            }
+                            setOnItemClickListener { _, _, p, _ ->
+                                dlgRef?.dismiss()
+                                jumpToPage(list[p].page)
+                            }
+                        }
+                        bodyHolder.addView(lv, FrameLayout.LayoutParams(-1, -1))
+                    }
+                }
+                3 -> {
+                    data class NoteRow(val page: Int, val label: String, val embedded: EmbeddedAnnotation? = null, val sahl: Library.AnnotationEntry? = null)
+                    val sahlAnns = Library.annotations(this, key)
+                    val items = ArrayList<NoteRow>()
+                    for (a in sahlAnns) {
+                        val pStr = getString(R.string.page_short, a.page + 1, d.pageCount)
+                        val body = (if (a.note.isNotBlank()) NoteFormat.decode(a.note).toString() else a.text).replace('\n', ' ').take(70)
+                        items += NoteRow(a.page, "$pStr  ·  $body", sahl = a)
+                    }
+                    for (ea in embeddedAnnotations) {
+                        val pStr = getString(R.string.page_short, ea.page + 1, d.pageCount)
+                        val body = ea.contents.ifBlank { ea.snippet }.ifBlank { ea.subtype }.replace('\n', ' ').take(70)
+                        items += NoteRow(ea.page, "$pStr  ·  $body", embedded = ea)
+                    }
+                    if (items.isEmpty()) {
+                        bodyHolder.addView(TextView(this).apply {
+                            text = getString(R.string.no_notes)
+                            textSize = 14.5f
+                            setTextColor(pal.sub)
+                            SahlUi.applyFont(this)
+                            gravity = Gravity.CENTER
+                            setPadding(dp(16), dp(28), dp(16), dp(28))
+                        }, FrameLayout.LayoutParams(-1, -1))
+                    } else {
+                        items.sortBy { it.page }
+                        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                        col.addView(SahlUi.pillButton(this, getString(R.string.export_notes), pal.accentSoft, pal.accent) {
+                            exportAllNotes(sahlAnns, embeddedAnnotations)
+                        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                        val lv = android.widget.ListView(this).apply {
+                            divider = null
+                            adapter = object : android.widget.BaseAdapter() {
+                                override fun getCount() = items.size
+                                override fun getItem(p: Int) = items[p]
+                                override fun getItemId(p: Int) = p.toLong()
+                                override fun getView(p: Int, cv: View?, parent: android.view.ViewGroup): View {
+                                    val tv = (cv as? TextView) ?: TextView(this@ReaderActivity).apply {
+                                        textSize = 14f
+                                        SahlUi.applyFont(this)
+                                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                                    }
+                                    tv.setTextColor(pal.text)
+                                    tv.text = items[p].label
+                                    return tv
+                                }
+                            }
+                            setOnItemClickListener { _, _, p, _ ->
+                                val item = items[p]
+                                dlgRef?.dismiss()
+                                jumpToPage(item.page)
+                                item.embedded?.let { onEmbeddedAnnotationTap(it) }
+                                item.sahl?.let { onAnnotationTap(it) }
+                            }
+                        }
+                        col.addView(lv, LinearLayout.LayoutParams(-1, 0, 1f))
+                        bodyHolder.addView(col, FrameLayout.LayoutParams(-1, -1))
+                    }
+                }
+            }
+        }
+
+        for (i in tabLabels.indices) {
+            val tv = TextView(this).apply {
+                text = getString(tabLabels[i])
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { renderTab(i) }
+            }
+            tabViews += tv
+            tabBar.addView(tv, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (i < tabLabels.lastIndex) marginEnd = dp(5)
+            })
+        }
+        rootBox.addView(tabBar)
+        rootBox.addView(bodyHolder, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        renderTab(activeTab)
+        dlgRef = SahlUi.sahlBottomSheet(
+            activity = this,
+            title = getString(R.string.navigator_title),
+            content = rootBox,
+            wrapInScroll = false,
+            maxHeightFraction = 0.64f,
+        )
+    }
+
+    private fun exportAllNotes(sahlAnns: List<Library.AnnotationEntry>, embedded: List<EmbeddedAnnotation>) {
+        val exportItems = ArrayList<NotesExporter.Item>()
+        for (a in sahlAnns) {
+            val notePlain = if (a.note.isNotBlank()) NoteFormat.decode(a.note).toString().trim() else ""
+            exportItems += NotesExporter.Item(a.page, a.text, notePlain)
+        }
+        for (ea in embedded) {
+            exportItems += NotesExporter.Item(ea.page, ea.snippet, ea.contents, ea.author)
+        }
+        val text = NotesExporter.format(
+            docTitle = name,
+            pageLabel = { p -> getString(R.string.page_of, p + 1, pdfView.pageCount) },
+            items = exportItems,
+        )
+        if (text.isBlank()) {
+            Toast.makeText(this, R.string.no_notes, Toast.LENGTH_SHORT).show()
             return
         }
-        SahlUi.sahlChoiceSheet(
-            activity = this,
-            title = getString(R.string.bookmarks),
-            items = list.map { bm ->
-                SahlUi.SheetItem(getString(R.string.page_of, bm.page + 1, pdfView.pageCount)) {
-                    jumpToPage(bm.page)
-                }
-            },
+        copyText(text)
+        startSafely(
+            Intent.createChooser(
+                Intent(Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_SUBJECT, name.removeSuffix(".pdf").removeSuffix(".PDF"))
+                    .putExtra(Intent.EXTRA_TEXT, text),
+                getString(R.string.export_notes),
+            ),
         )
     }
 
@@ -857,22 +1292,6 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 SahlUi.SheetItem(lbl) { applyReadingTheme(PdfView.ReadingTheme.entries[which]) }
             },
         )
-    }
-
-    private fun showContents() {
-        val d = doc ?: return
-        renderer.call({ d.toc() }) { r ->
-            val items = r.getOrDefault(emptyList())
-            if (items.isEmpty()) { Toast.makeText(this, R.string.no_contents, Toast.LENGTH_SHORT).show(); return@call }
-            SahlUi.sahlChoiceSheet(
-                activity = this,
-                title = getString(R.string.contents),
-                items = items.map { entry ->
-                    val label = "\u2003".repeat(entry.depth) + entry.title + "  ·  " + (entry.page + 1)
-                    SahlUi.SheetItem(label) { jumpToPage(entry.page) }
-                },
-            )
-        }
     }
 
     private fun askPage() {
@@ -958,6 +1377,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
         addRow(R.string.doc_info) { showInfo() }
         addRow(R.string.reading_theme) { toggleNight() }
         addRow(R.string.reflow_mode) { openReflowMode() }
+        addRow(R.string.auto_scroll, checked = autoScrollActive) { toggleAutoScroll() }
         addRow(R.string.read_aloud) { startReadAloud() }
         addRow(R.string.signature_pad) { showSignaturePicker() }
         addRow(R.string.save_annotated) { withFormEditsFlushed { startExportAnnotated() } }
@@ -1163,14 +1583,18 @@ class ReaderActivity : Activity(), PdfView.Listener {
     private fun saveSelection(withNote: Boolean, color: Int = 0x66F5C84C, style: String = "highlight") {
         val sel = pdfView.selection ?: return
         if (!withNote) {
-            Library.addAnnotation(this, key, sel.page, sel.rects, sel.text, "", color, style)
+            val entry = Library.addAnnotation(this, key, sel.page, sel.rects, sel.text, "", color, style)
+            history.record(AnnotationHistory.Action.AddAnnotation(entry))
             pdfView.setAnnotations(Library.annotations(this, key))
+            refreshAnnotateUiCallback?.invoke()
             pdfView.clearSelection()
             return
         }
         showNoteEditor(R.string.add_note, sel.text, "") { note ->
-            Library.addAnnotation(this, key, sel.page, sel.rects, sel.text, note, color, style)
+            val entry = Library.addAnnotation(this, key, sel.page, sel.rects, sel.text, note, color, style)
+            history.record(AnnotationHistory.Action.AddAnnotation(entry))
             pdfView.setAnnotations(Library.annotations(this, key))
+            refreshAnnotateUiCallback?.invoke()
             pdfView.clearSelection()
         }
     }
@@ -1351,36 +1775,6 @@ class ReaderActivity : Activity(), PdfView.Listener {
             negativeText = getString(android.R.string.cancel),
         )
         input.requestFocus()
-    }
-
-    private fun showAnnotations() {
-        data class NoteItem(val page: Int, val label: String, val embedded: EmbeddedAnnotation? = null)
-        val items = ArrayList<NoteItem>()
-        for (a in Library.annotations(this, key)) {
-            val pStr = getString(R.string.page_short, a.page + 1, pdfView.pageCount)
-            val body = (if (a.note.isNotBlank()) NoteFormat.decode(a.note).toString() else a.text).replace('\n', ' ').take(60)
-            items += NoteItem(a.page, "$pStr  ·  $body")
-        }
-        for (ea in embeddedAnnotations) {
-            val pStr = getString(R.string.page_short, ea.page + 1, pdfView.pageCount)
-            val body = ea.contents.ifBlank { ea.snippet }.ifBlank { ea.subtype }.replace('\n', ' ').take(60)
-            items += NoteItem(ea.page, "$pStr  ·  $body", ea)
-        }
-        if (items.isEmpty()) {
-            Toast.makeText(this, R.string.no_notes, Toast.LENGTH_SHORT).show()
-            return
-        }
-        items.sortBy { it.page }
-        SahlUi.sahlChoiceSheet(
-            activity = this,
-            title = getString(R.string.notes_title),
-            items = items.map { item ->
-                SahlUi.SheetItem(item.label) {
-                    jumpToPage(item.page)
-                    item.embedded?.let { onEmbeddedAnnotationTap(it) }
-                }
-            },
-        )
     }
 
     override fun onEmbeddedAnnotationTap(entry: EmbeddedAnnotation) {
@@ -1689,8 +2083,128 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onHighlightDragged(page: Int, text: String, rects: List<NormRect>) {
         val entry = Library.addAnnotation(this, key, page, rects, text, "", pdfView.penColor, "highlight")
+        history.record(AnnotationHistory.Action.AddAnnotation(entry))
         pdfView.setAnnotations(Library.annotations(this, key))
+        refreshAnnotateUiCallback?.invoke()
         onAnnotationTap(entry)
+    }
+
+    override fun onZoomChanged(zoom: Float) {
+        if (!::zoomPill.isInitialized) return
+        zoomPill.removeCallbacks(hideZoomPill)
+        if (zoom > 1.05f) {
+            zoomPill.text = "${(zoom * 100f).toInt()}%"
+            zoomPill.visibility = View.VISIBLE
+            zoomPill.animate().cancel()
+            zoomPill.alpha = 1f
+            zoomPill.postDelayed(hideZoomPill, 1800)
+        } else {
+            zoomPill.animate().cancel()
+            zoomPill.alpha = 0f
+            zoomPill.visibility = View.GONE
+        }
+    }
+
+    override fun onUserScrollInteract() {
+        if (autoScrollActive && !autoScrollPaused) {
+            autoScrollPaused = true
+            updateAutoScrollUi()
+        }
+    }
+
+    private fun showScrubberPreview(pageIdx: Int) {
+        val d = doc ?: return
+        val p = pageIdx.coerceIn(0, d.pageCount - 1)
+        val pct = ((p + 1) * 100 / d.pageCount).coerceIn(0, 100)
+        scrubberText.text = "${p + 1} / ${d.pageCount} · $pct%"
+        scrubberPreview.visibility = View.VISIBLE
+        val cached = navThumbCache.get(p)
+        if (cached != null) {
+            scrubberThumb.setImageBitmap(cached)
+            return
+        }
+        val gen = ++scrubberThumbGen
+        val wPx = dp(120)
+        renderer.call({ d.renderThumb(p, wPx) }) { res ->
+            val bmp = res.getOrNull() ?: return@call
+            navThumbCache.put(p, bmp)
+            if (gen == scrubberThumbGen && scrubberPreview.visibility == View.VISIBLE) {
+                scrubberThumb.setImageBitmap(bmp)
+            }
+        }
+    }
+
+    private fun hideScrubberPreview() {
+        scrubberThumbGen++
+        scrubberPreview.visibility = View.GONE
+    }
+
+    private fun buildAutoScrollBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.rounded(Color.parseColor("#EB0F1715"), dp(22).toFloat(), dp(1), Color.parseColor("#33FFFFFF"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+        }
+        bar.addView(barIcon(R.drawable.ic_remove, R.string.auto_scroll_slower) {
+            autoScrollSpeedDpPerSec = (autoScrollSpeedDpPerSec - 14f).coerceAtLeast(14f)
+            updateAutoScrollUi()
+        })
+        autoScrollPlayBtn = barIcon(R.drawable.ic_pause, R.string.tts_pause) {
+            autoScrollPaused = !autoScrollPaused
+            updateAutoScrollUi()
+            if (!autoScrollPaused) {
+                autoScrollLastNs = 0L
+                pdfView.postOnAnimation(autoScrollFrame)
+            }
+        }
+        bar.addView(autoScrollPlayBtn)
+        bar.addView(barIcon(R.drawable.ic_add, R.string.auto_scroll_faster) {
+            autoScrollSpeedDpPerSec = (autoScrollSpeedDpPerSec + 14f).coerceAtMost(180f)
+            updateAutoScrollUi()
+        })
+        autoScrollSpeedLabel = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2C25B"))
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        bar.addView(autoScrollSpeedLabel)
+        bar.addView(icon(R.drawable.ic_close, android.R.string.cancel) { stopAutoScroll() })
+        return bar
+    }
+
+    private fun updateAutoScrollUi() {
+        if (!::autoScrollPlayBtn.isInitialized) return
+        autoScrollPlayBtn.setImageResource(if (autoScrollPaused) R.drawable.ic_play else R.drawable.ic_pause)
+        autoScrollPlayBtn.contentDescription = getString(if (autoScrollPaused) R.string.tts_play else R.string.tts_pause)
+        val mult = (autoScrollSpeedDpPerSec / 42f)
+        autoScrollSpeedLabel.text = String.format(Locale.US, "%.1f×", mult)
+    }
+
+    private fun toggleAutoScroll() {
+        if (autoScrollActive) {
+            stopAutoScroll()
+            return
+        }
+        if (pdfView.flowMode != FlowMode.VERTICAL) {
+            pdfView.flowMode = FlowMode.VERTICAL
+        }
+        autoScrollActive = true
+        autoScrollPaused = false
+        autoScrollLastNs = 0L
+        autoScrollBar.visibility = View.VISIBLE
+        updateAutoScrollUi()
+        setBars(false)
+        pdfView.postOnAnimation(autoScrollFrame)
+    }
+
+    private fun stopAutoScroll() {
+        autoScrollActive = false
+        autoScrollPaused = false
+        if (::pdfView.isInitialized) pdfView.removeCallbacks(autoScrollFrame)
+        if (::autoScrollBar.isInitialized) autoScrollBar.visibility = View.GONE
     }
 
     override fun onAnnotationTap(entry: Library.AnnotationEntry) {
@@ -1798,8 +2312,10 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
         row.addView(SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
+            history.record(AnnotationHistory.Action.RemoveAnnotation(current))
             Library.removeAnnotation(this, key, current.id)
             pdfView.setAnnotations(Library.annotations(this, key))
+            refreshAnnotateUiCallback?.invoke()
             dlgRef?.dismiss()
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         if (entry.text.isNotBlank()) {
@@ -1849,9 +2365,18 @@ class ReaderActivity : Activity(), PdfView.Listener {
             0xFFE53935.toInt(), // Red
             0xFF111C18.toInt(), // Ink Black
         )
+        val penWidths = listOf(
+            0.0025f to R.string.stroke_thin,
+            0.0045f to R.string.stroke_medium,
+            0.0080f to R.string.stroke_thick,
+        )
         pdfView.penColor = penColors[0]
+        pdfView.penWidth = penWidths[1].first
         val colorDots = ArrayList<View>()
+        val widthBtns = ArrayList<TextView>()
         val toolBtns = LinkedHashMap<PdfView.ToolMode, TextView>()
+        lateinit var undoBtn: TextView
+        lateinit var redoBtn: TextView
 
         fun refreshAnnotateUi() {
             for ((m, tv) in toolBtns) {
@@ -1864,7 +2389,17 @@ class ReaderActivity : Activity(), PdfView.Listener {
                 val sel = pdfView.penColor == c
                 colorDots[i].background = Ui.rounded(c, dp(11).toFloat(), if (sel) dp(2) else 0, Color.WHITE)
             }
+            for (i in widthBtns.indices) {
+                val sel = kotlin.math.abs(pdfView.penWidth - penWidths[i].first) < 0.0005f
+                widthBtns[i].background = Ui.rounded(if (sel) getColor(R.color.sahl_gold) else Color.parseColor("#22FFFFFF"), dp(12).toFloat())
+                widthBtns[i].setTextColor(if (sel) Color.parseColor("#111C18") else Color.WHITE)
+            }
+            undoBtn.alpha = if (history.canUndo) 1f else 0.35f
+            undoBtn.isEnabled = history.canUndo
+            redoBtn.alpha = if (history.canRedo) 1f else 0.35f
+            redoBtn.isEnabled = history.canRedo
         }
+        refreshAnnotateUiCallback = ::refreshAnnotateUi
 
         fun toolBtn(mode: PdfView.ToolMode, label: Int) = TextView(this).apply {
             text = getString(label)
@@ -1903,15 +2438,42 @@ class ReaderActivity : Activity(), PdfView.Listener {
         }, lp())
         toolsRow.addView(toolBtn(PdfView.ToolMode.ERASER, R.string.eraser), lp())
 
-        toolsRow.addView(TextView(this).apply {
+        undoBtn = TextView(this).apply {
             text = getString(R.string.undo)
             textSize = 12.5f
             SahlUi.applyFont(this, bold = true)
             setTextColor(Color.WHITE)
             background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(14).toFloat())
             setPadding(dp(11), dp(6), dp(11), dp(6))
-            setOnClickListener { pdfView.setInks(Library.undoInk(this@ReaderActivity, key)) }
-        }, lp())
+            setOnClickListener { performAnnotationUndo() }
+        }
+        toolsRow.addView(undoBtn, lp())
+
+        redoBtn = TextView(this).apply {
+            text = getString(R.string.redo)
+            textSize = 12.5f
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(Color.WHITE)
+            background = Ui.rounded(Color.parseColor("#22FFFFFF"), dp(14).toFloat())
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setOnClickListener { performAnnotationRedo() }
+        }
+        toolsRow.addView(redoBtn, lp())
+
+        for ((wVal, lblRes) in penWidths) {
+            val wb = TextView(this).apply {
+                text = getString(lblRes)
+                textSize = 11.5f
+                SahlUi.applyFont(this, bold = true)
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+                setOnClickListener {
+                    pdfView.penWidth = wVal
+                    refreshAnnotateUi()
+                }
+            }
+            widthBtns += wb
+            toolsRow.addView(wb, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(5) })
+        }
 
         for (c in penColors) {
             val dot = View(this).apply {
@@ -1948,50 +2510,131 @@ class ReaderActivity : Activity(), PdfView.Listener {
             setBars(true)
             annotateBar.visibility = View.VISIBLE
             if (pdfView.toolMode == PdfView.ToolMode.NONE) pdfView.toolMode = PdfView.ToolMode.PEN
+            refreshAnnotateUiCallback?.invoke()
         } else {
             annotateBar.visibility = View.GONE
             pdfView.toolMode = PdfView.ToolMode.NONE
+            refreshAnnotateUiCallback?.invoke()
         }
     }
 
+    private fun performAnnotationUndo() {
+        val act = history.popUndo() ?: return
+        when (act) {
+            is AnnotationHistory.Action.AddAnnotation -> {
+                Library.removeAnnotation(this, key, act.entry.id)
+                pdfView.setAnnotations(Library.annotations(this, key))
+            }
+            is AnnotationHistory.Action.RemoveAnnotation -> {
+                pdfView.setAnnotations(Library.restoreAnnotation(this, key, act.entry))
+            }
+            is AnnotationHistory.Action.AddInk -> {
+                pdfView.setInks(Library.removeInk(this, key, act.stroke.id))
+            }
+            is AnnotationHistory.Action.RemoveInk -> {
+                pdfView.setInks(Library.restoreInk(this, key, act.stroke))
+            }
+            is AnnotationHistory.Action.AddShape -> {
+                pdfView.setShapes(Library.removeShape(this, key, act.shape.id))
+            }
+            is AnnotationHistory.Action.RemoveShape -> {
+                pdfView.setShapes(Library.restoreShape(this, key, act.shape))
+            }
+            is AnnotationHistory.Action.AddSignature -> {
+                pdfView.setSignatures(Library.removeSignature(this, key, act.sig.id))
+            }
+            is AnnotationHistory.Action.RemoveSignature -> {
+                pdfView.setSignatures(Library.restoreSignature(this, key, act.sig))
+            }
+        }
+        refreshAnnotateUiCallback?.invoke()
+    }
+
+    private fun performAnnotationRedo() {
+        val act = history.popRedo() ?: return
+        when (act) {
+            is AnnotationHistory.Action.AddAnnotation -> {
+                pdfView.setAnnotations(Library.restoreAnnotation(this, key, act.entry))
+            }
+            is AnnotationHistory.Action.RemoveAnnotation -> {
+                Library.removeAnnotation(this, key, act.entry.id)
+                pdfView.setAnnotations(Library.annotations(this, key))
+            }
+            is AnnotationHistory.Action.AddInk -> {
+                pdfView.setInks(Library.restoreInk(this, key, act.stroke))
+            }
+            is AnnotationHistory.Action.RemoveInk -> {
+                pdfView.setInks(Library.removeInk(this, key, act.stroke.id))
+            }
+            is AnnotationHistory.Action.AddShape -> {
+                pdfView.setShapes(Library.restoreShape(this, key, act.shape))
+            }
+            is AnnotationHistory.Action.RemoveShape -> {
+                pdfView.setShapes(Library.removeShape(this, key, act.shape.id))
+            }
+            is AnnotationHistory.Action.AddSignature -> {
+                pdfView.setSignatures(Library.restoreSignature(this, key, act.sig))
+            }
+            is AnnotationHistory.Action.RemoveSignature -> {
+                pdfView.setSignatures(Library.removeSignature(this, key, act.sig.id))
+            }
+        }
+        refreshAnnotateUiCallback?.invoke()
+    }
+
     override fun onInkAdded(page: Int, color: Int, width: Float, points: List<Float>) {
-        Library.addInk(this, key, page, color, width, points)
+        val stroke = Library.addInk(this, key, page, color, width, points)
+        history.record(AnnotationHistory.Action.AddInk(stroke))
         pdfView.setInks(Library.inks(this, key))
+        refreshAnnotateUiCallback?.invoke()
     }
 
     override fun onInkErased(id: String) {
+        val existing = Library.inks(this, key).firstOrNull { it.id == id }
+        if (existing != null) history.record(AnnotationHistory.Action.RemoveInk(existing))
         pdfView.setInks(Library.removeInk(this, key, id))
+        refreshAnnotateUiCallback?.invoke()
     }
 
     override fun onStickyTap(page: Int, nx: Float, ny: Float) {
         val rect = NormRect(nx, ny, (nx + 0.04f).coerceAtMost(1f), (ny + 0.04f).coerceAtMost(1f))
         showNoteEditor(R.string.sticky_note, "", "") { note ->
             if (note.isNotBlank()) {
-                Library.addAnnotation(this, key, page, listOf(rect), getString(R.string.sticky_note), note, 0xFFF5C84C.toInt(), "sticky")
+                val entry = Library.addAnnotation(this, key, page, listOf(rect), getString(R.string.sticky_note), note, 0xFFF5C84C.toInt(), "sticky")
+                history.record(AnnotationHistory.Action.AddAnnotation(entry))
                 pdfView.setAnnotations(Library.annotations(this, key))
+                refreshAnnotateUiCallback?.invoke()
             }
             toggleAnnotateBar(forceClose = true)
         }
     }
 
     override fun onShapeAdded(page: Int, kind: String, x1: Float, y1: Float, x2: Float, y2: Float, color: Int, width: Float) {
-        Library.addShape(this, key, page, kind, x1, y1, x2, y2, color, width)
+        val shape = Library.addShape(this, key, page, kind, x1, y1, x2, y2, color, width)
+        history.record(AnnotationHistory.Action.AddShape(shape))
         pdfView.setShapes(Library.shapes(this, key))
+        refreshAnnotateUiCallback?.invoke()
     }
 
     override fun onShapeErased(id: String) {
+        val existing = Library.shapes(this, key).firstOrNull { it.id == id }
+        if (existing != null) history.record(AnnotationHistory.Action.RemoveShape(existing))
         pdfView.setShapes(Library.removeShape(this, key, id))
+        refreshAnnotateUiCallback?.invoke()
     }
 
     override fun onTextTap(page: Int, nx: Float, ny: Float) {
-        showNoteEditor(R.string.free_text, "", "") { text ->
-            if (text.isNotBlank()) {
-                Library.addShape(
+        showNoteEditor(R.string.free_text, "", "") { raw ->
+            val plain = NoteFormat.decode(raw).toString().trim()
+            if (plain.isNotBlank()) {
+                val shape = Library.addShape(
                     this, key, page, "text",
                     nx, ny, (nx + 0.25f).coerceAtMost(1f), (ny + 0.06f).coerceAtMost(1f),
-                    pdfView.penColor, pdfView.penWidth, text,
+                    pdfView.penColor, pdfView.penWidth, plain,
                 )
+                history.record(AnnotationHistory.Action.AddShape(shape))
                 pdfView.setShapes(Library.shapes(this, key))
+                refreshAnnotateUiCallback?.invoke()
             }
             toggleAnnotateBar(forceClose = true)
         }
@@ -2000,13 +2643,70 @@ class ReaderActivity : Activity(), PdfView.Listener {
     override fun onShapeTap(entry: Library.ShapeEntry) {
         if (entry.kind == "text") {
             showNoteEditor(R.string.free_text, "", entry.text) { updated ->
-                if (updated.isBlank()) {
+                val plain = NoteFormat.decode(updated).toString().trim()
+                if (plain.isBlank()) {
+                    history.record(AnnotationHistory.Action.RemoveShape(entry))
                     pdfView.setShapes(Library.removeShape(this, key, entry.id))
+                    refreshAnnotateUiCallback?.invoke()
                 } else {
-                    pdfView.setShapes(Library.updateShapeText(this, key, entry.id, NoteFormat.decode(updated).toString()))
+                    pdfView.setShapes(Library.updateShapeText(this, key, entry.id, plain))
                 }
             }
+            return
         }
+        val pal = Palette(this)
+        var current = entry
+        var dlgRef: android.app.Dialog? = null
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val colors = intArrayOf(
+            0xFFFFF04D.toInt(),
+            0xFF5CE6FF.toInt(),
+            0xFF7BFF6B.toInt(),
+            0xFFFF85B3.toInt(),
+            0xFFE53935.toInt(),
+            0xFF111C18.toInt(),
+        )
+        val dots = ArrayList<View>()
+        val colorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(12))
+        }
+        fun refreshDots() {
+            for (i in dots.indices) {
+                val sel = current.color == colors[i]
+                dots[i].background = Ui.rounded(colors[i], dp(14).toFloat(), if (sel) dp(2) else dp(1), if (sel) pal.text else pal.divider)
+            }
+        }
+        for (c in colors) {
+            val dot = View(this).apply {
+                setOnClickListener {
+                    current = current.copy(color = c)
+                    pdfView.setShapes(Library.updateShapeColor(this@ReaderActivity, key, current.id, c))
+                    refreshDots()
+                }
+            }
+            dots += dot
+            colorRow.addView(dot, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
+        }
+        refreshDots()
+        content.addView(colorRow)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        actions.addView(SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
+            history.record(AnnotationHistory.Action.RemoveShape(current))
+            pdfView.setShapes(Library.removeShape(this, key, current.id))
+            refreshAnnotateUiCallback?.invoke()
+            dlgRef?.dismiss()
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        actions.addView(SahlUi.pillButton(this, getString(android.R.string.ok), pal.accent, pal.onAccent) {
+            dlgRef?.dismiss()
+        })
+        content.addView(actions)
+        dlgRef = SahlUi.sahlDialog(
+            activity = this,
+            title = getString(R.string.shape_options),
+            content = content,
+        )
     }
 
     override fun onAnnotationMoved(id: String, rects: List<NormRect>) {
@@ -2302,12 +3002,14 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val rect = NormRect(left, top, left + w, top + h)
         val sig = pendingSignature
         val stamp = pendingStampText
-        if (sig != null) {
-            Library.addSignature(this, key, page, rect, sig.color, sig.strokes)
-        } else if (stamp != null) {
-            Library.addSignature(this, key, page, rect, pendingStampColor, emptyList(), stamp)
+        val addedSig = when {
+            sig != null -> Library.addSignature(this, key, page, rect, sig.color, sig.strokes)
+            stamp != null -> Library.addSignature(this, key, page, rect, pendingStampColor, emptyList(), stamp)
+            else -> null
         }
+        if (addedSig != null) history.record(AnnotationHistory.Action.AddSignature(addedSig))
         pdfView.setSignatures(Library.signatures(this, key))
+        refreshAnnotateUiCallback?.invoke()
         pdfView.toolMode = PdfView.ToolMode.NONE
         pendingSignature = null
         pendingStampText = null
@@ -2349,7 +3051,9 @@ class ReaderActivity : Activity(), PdfView.Listener {
         )
         row.addView(
             SahlUi.pillButton(this, getString(R.string.delete), pal.danger, pal.onAccent) {
+                history.record(AnnotationHistory.Action.RemoveSignature(sig))
                 pdfView.setSignatures(Library.removeSignature(this, key, sig.id))
+                refreshAnnotateUiCallback?.invoke()
                 dlgRef?.dismiss()
             },
             LinearLayout.LayoutParams(0, -2, 1.3f),
@@ -3077,6 +3781,12 @@ class ReaderActivity : Activity(), PdfView.Listener {
         val rtl = pdfView.flowMode == FlowMode.HORIZONTAL_RTL
         val step = pdfView.height * 0.3f
         when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN -> if (volumeKeysTurn && !ttsPlaying) {
+                pdfView.goTo(pdfView.stepPage(dir = 1)); return true
+            }
+            KeyEvent.KEYCODE_VOLUME_UP -> if (volumeKeysTurn && !ttsPlaying) {
+                pdfView.goTo(pdfView.stepPage(dir = -1)); return true
+            }
             KeyEvent.KEYCODE_DPAD_DOWN -> if (!barsShown) { pdfView.scrollByAnimated(step); return true }
             KeyEvent.KEYCODE_DPAD_UP -> if (!barsShown) { pdfView.scrollByAnimated(-step); return true }
             KeyEvent.KEYCODE_DPAD_RIGHT -> if (!barsShown) { pdfView.goTo(pdfView.stepPage(dir = if (rtl) -1 else 1)); return true }
@@ -3101,6 +3811,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (autoScrollActive) { stopAutoScroll(); return }
         if (reflowOpen) { closeReflowMode(); return }
         if (::annotateBar.isInitialized && annotateBar.visibility == View.VISIBLE) { toggleAnnotateBar(forceClose = true); return }
         if (searchOpen) { closeSearch(); return }
@@ -3112,6 +3823,7 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onPause() {
         activityResumed = false
+        stopAutoScroll()
         super.onPause()
         val d = doc
         if (d != null) {
@@ -3124,7 +3836,10 @@ class ReaderActivity : Activity(), PdfView.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopAutoScroll()
         if (::pagePill.isInitialized) pagePill.removeCallbacks(hidePill)
+        if (::zoomPill.isInitialized) zoomPill.removeCallbacks(hideZoomPill)
+        navThumbCache.evictAll()
         formFlushHandler.removeCallbacks(formFlushRunnable)
         pendingFormTmpFile?.delete()
         pendingFormTmpFile = null

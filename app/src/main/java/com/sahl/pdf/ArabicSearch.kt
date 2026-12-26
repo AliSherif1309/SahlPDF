@@ -28,6 +28,8 @@ object ArabicSearch {
         '\u0623', '\u0625', '\u0622', '\u0671' -> '\u0627' // أ إ آ ٱ -> ا
         '\u0649' -> '\u064A' // ى -> ي
         '\u0629' -> '\u0647' // ة -> ه
+        in '\u0660'..'\u0669' -> ('0'.code + (ch.code - 0x0660)).toChar() // ٠-٩ -> 0-9
+        in '\u06F0'..'\u06F9' -> ('0'.code + (ch.code - 0x06F0)).toChar() // ۰-۹ -> 0-9
         else -> ch.lowercaseChar()
     }
 

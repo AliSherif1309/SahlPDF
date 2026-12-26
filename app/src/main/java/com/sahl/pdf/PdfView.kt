@@ -57,6 +57,8 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         fun onSignatureTap(sig: Library.SignaturePlacement)
         fun onSignatureMoved(id: String, rect: NormRect)
         fun onFormFieldTap(field: FormField)
+        fun onZoomChanged(zoom: Float) {}
+        fun onUserScrollInteract() {}
     }
 
     var listener: Listener? = null
@@ -390,6 +392,16 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         val target = (sy + dy).coerceIn(minY(), maxY())
         scroller.startScroll(sx.roundToInt(), sy.roundToInt(), 0, (target - sy).roundToInt(), 220)
         postInvalidateOnAnimation()
+    }
+
+    /** Smoothly scrolls vertically by [dy] pixels (used by hands-free auto-scroll). Returns false at bottom. */
+    fun scrollByContinuous(dy: Float): Boolean {
+        val maxScroll = maxY()
+        if (sy >= maxScroll - 0.5f && dy > 0f) return false
+        sy = (sy + dy).coerceIn(minY(), maxScroll)
+        notifyPage()
+        invalidate()
+        return sy < maxScroll - 0.5f
     }
 
     // ---- layout ------------------------------------------------------------------------
@@ -770,6 +782,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
     // ---- gestures ----------------------------------------------------------------------
 
     private var scaling = false
+    private var multiTouchActive = false
     private var selectingDrag = false
     private var selectAnchorChar = -1
     private var selectPage = -1
@@ -1029,7 +1042,24 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (toolMode == ToolMode.HIGHLIGHT) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                multiTouchActive = false
+                listener?.onUserScrollInteract()
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTouchActive = true
+                hlDragPage = -1
+                hlPreviewRects = emptyList()
+                activeInkPage = -1
+                activeInkPts.clear()
+                activeShapePage = -1
+                invalidate()
+            }
+        }
+        val isFinalUp = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+
+        if (!multiTouchActive && toolMode == ToolMode.HIGHLIGHT) {
             if (event.pointerCount == 1) {
                 val d = doc
                 val rtl = flowMode == FlowMode.HORIZONTAL_RTL
@@ -1083,11 +1113,8 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                         return true
                     }
                 }
-            } else {
-                hlDragPage = -1
-                hlPreviewRects = emptyList()
             }
-        } else if (toolMode == ToolMode.PEN || toolMode == ToolMode.MARKER) {
+        } else if (!multiTouchActive && (toolMode == ToolMode.PEN || toolMode == ToolMode.MARKER)) {
             if (event.pointerCount == 1) {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -1121,11 +1148,8 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                         return true
                     }
                 }
-            } else {
-                activeInkPage = -1
-                activeInkPts.clear()
             }
-        } else if (toolMode == ToolMode.RECT || toolMode == ToolMode.CIRCLE || toolMode == ToolMode.ARROW) {
+        } else if (!multiTouchActive && (toolMode == ToolMode.RECT || toolMode == ToolMode.CIRCLE || toolMode == ToolMode.ARROW)) {
             if (event.pointerCount == 1) {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -1150,25 +1174,26 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (activeShapePage >= 0) {
                         val p = activeShapePage
                         activeShapePage = -1
-                        val kind = when (toolMode) {
-                            ToolMode.RECT -> "rect"
-                            ToolMode.CIRCLE -> "circle"
-                            else -> "arrow"
+                        if (kotlin.math.hypot((shapeX2 - shapeX1).toDouble(), (shapeY2 - shapeY1).toDouble()) >= 0.008) {
+                            val kind = when (toolMode) {
+                                ToolMode.RECT -> "rect"
+                                ToolMode.CIRCLE -> "circle"
+                                else -> "arrow"
+                            }
+                            listener?.onShapeAdded(p, kind, shapeX1, shapeY1, shapeX2, shapeY2, penColor, penWidth)
                         }
-                        listener?.onShapeAdded(p, kind, shapeX1, shapeY1, shapeX2, shapeY2, penColor, penWidth)
                         invalidate()
                         return true
                     }
                 }
-            } else {
-                activeShapePage = -1
             }
-        } else if (toolMode == ToolMode.ERASER && event.pointerCount == 1) {
+        } else if (!multiTouchActive && toolMode == ToolMode.ERASER && event.pointerCount == 1) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
                 hitTestPage(event.x, event.y)?.let { (p, nx, ny) -> eraseNear(p, nx, ny) }
                 return true
             }
         }
+        if (isFinalUp) multiTouchActive = false
 
         if (movingStickyId != null || movingShapeId != null || movingSignatureId != null) {
             if (event.actionMasked == MotionEvent.ACTION_MOVE) {
@@ -1304,7 +1329,7 @@ class PdfView(context: Context, private val renderer: Renderer) : View(context) 
         sx = (sx + fx) * k - fx
         sy = (sy + fy) * k - fy
         zoom = nz
-        clamp(); notifyPage(); invalidate()
+        clamp(); notifyPage(); listener?.onZoomChanged(nz); invalidate()
     }
 
     fun animateZoom(target: Float, fx: Float = width / 2f, fy: Float = height / 2f) {

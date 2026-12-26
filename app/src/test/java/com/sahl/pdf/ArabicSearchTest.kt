@@ -27,4 +27,13 @@ class ArabicSearchTest {
         assertEquals(1, alefHits.size)
         assertEquals("إِقْرَأْ", text.substring(alefHits[0].origStart, alefHits[0].origEndExclusive))
     }
+
+    @Test
+    fun normalizeAndFindMatches_handlesArabicIndicDigits() {
+        assertEquals("عام 1446 هجري 2025", ArabicSearch.normalize("عام ١٤٤٦ هجري ٢٠٢٥"))
+        val text = "الصفحة ١٢٣ من الكتاب"
+        val hits = ArabicSearch.findMatches(text, "123")
+        assertEquals(1, hits.size)
+        assertEquals("١٢٣", text.substring(hits[0].origStart, hits[0].origEndExclusive))
+    }
 }
